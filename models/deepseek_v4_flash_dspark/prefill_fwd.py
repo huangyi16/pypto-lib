@@ -29,6 +29,7 @@ from moe import (
     N_LOCAL,
     N_RANKS,
     PREFILL_MOE_SCALE_PAD,
+    PREFILL_MOE_T_TILE,
     PREFILL_MOE_TOTAL_CAP,
     T,
     TOPK,
@@ -125,6 +126,119 @@ from lm_head import (
     lm_head,
 )
 from rmsnorm import rms_norm
+
+
+def _add_prefill_ep_options(parser):
+    env = os.environ
+    parser.add_argument("--prefill-ep-backend", choices=("native", "moonep"),
+                        default=env.get("PYPTO_DSPARK_PREFILL_EP_BACKEND", "native"))
+    parser.add_argument("--moonep-min-copy-rows", type=int,
+                        default=env.get("PYPTO_DSPARK_MOONEP_MIN_COPY_ROWS", "128"))
+    parser.add_argument("--moonep-slots", type=int, default=env.get("PYPTO_DSPARK_MOONEP_SLOTS", "2"))
+    parser.add_argument("--moonep-workers-per-slot", type=int,
+                        default=env.get("PYPTO_DSPARK_MOONEP_WORKERS_PER_SLOT", "2"))
+
+
+_ep_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+_add_prefill_ep_options(_ep_parser)
+_ep_options, _ = _ep_parser.parse_known_args()
+PREFILL_EP_BACKEND = _ep_options.prefill_ep_backend
+if PREFILL_EP_BACKEND not in ("native", "moonep"):
+    raise ValueError(f"Unknown prefill EP backend {PREFILL_EP_BACKEND!r}")
+
+if PREFILL_EP_BACKEND == "moonep":
+    from prefill_moonep_device import clear_moonep_signals, make_prefill_moonep_local
+    from prefill_moonep_plan import SIGNAL_WIDTH, grouped_capacity
+    from moe import PREFILL_MOE_EXPERT_SCALE_PAD
+
+    prefill_moonep_local = make_prefill_moonep_local(
+        PREFILL_MOE_T_TILE, N_RANKS, N_LOCAL, _ep_options.moonep_slots,
+        _ep_options.moonep_workers_per_slot, _ep_options.moonep_min_copy_rows,
+    )
+
+
+def _with_prefill_ep_windows(function):
+    """Specialize the flat host/device window ABI while sharing the full layer schedule.
+
+    PyPTO reads ordinary, explicitly typed Python functions at JIT time. Use
+    the same window list for allocation, views, parameters and call operands.
+    """
+    if PREFILL_EP_BACKEND == "native":
+        return function
+
+    import ast
+    import hashlib
+    import inspect
+    import linecache
+
+    slots = _ep_options.moonep_slots
+    rows = grouped_capacity(N_RANKS, PREFILL_MOE_T_TILE, N_LOCAL, TOPK, _ep_options.moonep_min_copy_rows)
+    expert_width = (N_EXPERTS_GLOBAL + 15) // 16 * 16
+    signals = ("hist_signal", "x_signal", "y_signal", "retired_signal", "w13_signal", "w2_signal", "consumed")
+    # Each CHIP window parameter has its own buffer and distributed view.
+    windows = [
+        ("hist", [N_RANKS, expert_width], "INT32"),
+        ("x_window", [rows, D], "INT8"),
+        ("scale_window", [rows, PREFILL_MOE_EXPERT_SCALE_PAD], "FP32"),
+        ("y_window", [rows, D], "BF16"),
+        *((name, [N_RANKS, SIGNAL_WIDTH], "INT32") for name in signals),
+        ("slot_w1", [slots * MOE_INTER, D], "INT8"), ("slot_s1", [slots, MOE_INTER], "FP32"),
+        ("slot_w3", [slots * MOE_INTER, D], "INT8"), ("slot_s3", [slots, MOE_INTER], "FP32"),
+        ("slot_w2", [slots * D, MOE_INTER], "INT8"), ("slot_s2", [slots, D], "FP32"),
+    ]
+    native = ["recv_meta", "recv_x", "recv_aux", "arrived", "data_arrived", "routed_y_buf", "combine_arrived", "stage_done"]
+
+    def replace_windows(items, names, expected, replacement):
+        start = names.index(expected[0])
+        end = start + len(expected)
+        if names[start:end] != expected:
+            raise ValueError(f"Unexpected EP window order in {function.__name__}: {names[start:end]}")
+        items[start:end] = replacement
+
+    def assignment_names(body):
+        return [ast.unparse(stmt.targets[0]) if isinstance(stmt, ast.Assign) else None for stmt in body]
+
+    definition = ast.parse(inspect.getsource(function)).body[0]
+    definition.decorator_list = []
+    if function.__name__ == "prefill_fwd":
+        params = []
+        for name, shape, dtype in windows:
+            annotation = ast.parse(f"pld.DistributedTensor[{shape}, pl.{dtype}]", mode="eval").body
+            params.append(ast.arg(arg=name, annotation=annotation))
+        args = definition.args.args
+        replace_windows(args, [arg.arg for arg in args], native, params)
+    else:
+        allocation_names = [name + "_buf" for name in native]
+        allocations = [f"{name}_buf = pld.alloc_window_buffer({shape}, dtype=pl.{dtype})"
+                       for name, shape, dtype in windows]
+        replace_windows(definition.body, assignment_names(definition.body), allocation_names,
+                        ast.parse("\n".join(allocations)).body)
+        rank_loop = next(stmt for stmt in definition.body if isinstance(stmt, ast.For)
+                         and ast.unparse(stmt.iter) == "pl.range(pld.world_size())")
+        bindings = [f"{name} = pld.window({name}_buf, {shape}, dtype=pl.{dtype})"
+                    for name, shape, dtype in windows]
+        replace_windows(rank_loop.body, assignment_names(rank_loop.body), native, ast.parse("\n".join(bindings)).body)
+
+    for call in (node for node in ast.walk(definition) if isinstance(node, ast.Call)):
+        if not isinstance(call.func, ast.Name):
+            continue
+        if call.func.id in ("prefill_moe_local", "prefill_fwd"):
+            operands = [ast.Name(id=name, ctx=ast.Load()) for name, _, _ in windows]
+            replace_windows(call.args, [ast.unparse(arg) for arg in call.args], native, operands)
+            if call.func.id == "prefill_moe_local":
+                call.func.id = prefill_moonep_local.__name__
+        elif call.func.id == "clear_prefill_moe_signals":
+            call.func.id = clear_moonep_signals.__name__
+            call.args = [ast.Name(id=name, ctx=ast.Load()) for name in ("stage_token", *signals, "N_RANKS")]
+
+    # PyPTO inspects the specialized Python source during deferred JIT compilation.
+    source = ast.unparse(ast.fix_missing_locations(definition)) + "\n"
+    digest = hashlib.sha256(source.encode()).hexdigest()[:16]
+    filename = f"{function.__code__.co_filename}.{function.__name__}.moonep.{digest}.py"
+    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+    namespace = dict(function.__globals__)
+    exec(compile(source, filename, "exec"), namespace)
+    return namespace[function.__name__]
 
 
 # Dynamic shape variables.
@@ -267,6 +381,7 @@ def _copy_target_hc_row(
 
 
 @pl.jit(auto_scope=False)
+@_with_prefill_ep_windows
 def prefill_fwd(
     x_hc: pl.InOut[pl.Tensor[[FWD_GROUP_TOKENS_DYN, HC_MULT, D], pl.FP32]],
     query_start_loc: pl.Tensor[[QUERY_START_LOC_DYN], pl.INT32],
@@ -1174,6 +1289,7 @@ def prefill_fwd(
 
 # DSA-CP layer-major multi-wave forward.
 @pl.jit.host
+@_with_prefill_ep_windows
 def l3_prefill_fwd(
     x_hc: pl.InOut[pl.Tensor[[N_RANKS, FWD_GROUP_TOKENS_DYN, HC_MULT, D], pl.FP32]],
     query_start_loc: pl.Tensor[[N_RANKS, QUERY_START_LOC_DYN], pl.INT32],
@@ -2260,6 +2376,7 @@ def compare_functions():
 
 def main():
     parser = argparse.ArgumentParser(description="DeepSeek-V4 Flash DSA-CP 43-layer prefill-forward driver.")
+    _add_prefill_ep_options(parser)
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument(
