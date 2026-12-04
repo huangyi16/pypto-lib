@@ -133,7 +133,7 @@ def _add_prefill_ep_options(parser):
     parser.add_argument("--prefill-ep-backend", choices=("native", "moonep"),
                         default=env.get("PYPTO_DSPARK_PREFILL_EP_BACKEND", "native"))
     parser.add_argument("--moonep-min-copy-rows", type=int,
-                        default=env.get("PYPTO_DSPARK_MOONEP_MIN_COPY_ROWS", "128"))
+                        default=env.get("PYPTO_DSPARK_MOONEP_MIN_COPY_ROWS", "384"))
     parser.add_argument("--moonep-slots", type=int, default=env.get("PYPTO_DSPARK_MOONEP_SLOTS", "2"))
     parser.add_argument("--moonep-workers-per-slot", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_WORKERS_PER_SLOT", "2"))

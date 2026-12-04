@@ -21,7 +21,7 @@ if __name__ == "__main__":
 
 from moe import (
     D, HC_DIM, HC_MULT, MIX_HC, MOE_INTER, MOE_ROUNDS, N_EXPERTS_GLOBAL,
-    N_LOCAL, N_RANKS, PREFILL_MOE_EXPERT_SCALE_PAD as SCALE_PAD, T, TOPK, VOCAB,
+    N_LOCAL, N_RANKS, PREFILL_MOE_EXPERT_SCALE_PAD as SCALE_PAD, T, TOPK, TP_SIZE, VOCAB,
     INT8_AMAX_EPS, INT8_SCALE_MAX, PREFILL_ACT_INTER_TILE, PREFILL_D_OUT_ACT_TILE, PREFILL_D_OUT_TILE,
     PREFILL_INTER_K_TILE, PREFILL_K_TILE, PREFILL_MM_INTER_TILE, PREFILL_QUANT_TILE, PREFILL_RECV_TILE,
     INT64_PER_CACHE_LINE, PREFILL_INPUT_ID_TILE, PREFILL_LOCAL_T_DYN,
@@ -29,7 +29,7 @@ from moe import (
 )
 from prefill_moonep_plan import (
     INDEX_WIDTH, SIGNAL_WIDTH, exchange_route_histogram, grouped_capacity,
-    max_foreign_waves, plan_routes,
+    plan_routes,
 )
 from prefill_moonep_transport import (
     combine_routed_rows, dispatch_token_rows, exchange_ready, retire_transport, zero_tail_scales,
@@ -278,12 +278,11 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
 
 @pl.jit.inline(auto_scope=False)
 def make_bank_groups(
-    allocation: pl.Tensor, bases: pl.Tensor, slot_table: pl.Tensor,
+    allocation: pl.Tensor, bases: pl.Tensor, slot_table: pl.Tensor, groups: pl.Tensor,
     rank: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX], plan_ready: pl.Scalar[pl.TASK_ID],
     experts_per_rank: pl.constexpr, slot_width: pl.constexpr, width: pl.constexpr, home: pl.constexpr,
 ):
     """Gather the compact base and row count in physical bank order."""
-    groups = pl.create_tensor([width, INDEX_WIDTH], dtype=pl.INT32)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_bank_groups", deps=[plan_ready]) as ready:
         group_tile = pl.tile.full([width, INDEX_WIDTH], dtype=pl.INT32, value=0)
         for index in pl.range(width):
@@ -301,10 +300,12 @@ def make_bank_groups(
                     pl.write(group_tile, [index, 0], base)
                     pl.write(group_tile, [index, 1], count)
         groups = pl.store(group_tile, [0, 0], groups)
-    return groups, ready
+    return ready
 
 
-def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers_per_slot=4, min_copy_rows=0):
+def make_moonep_prefill_tile(
+    capacity, ranks, experts_per_rank, slots=4, workers_per_slot=4, min_copy_rows=0, copy_inactive=True,
+):
     """Specialize both physical expert banks and the direct-address receive windows."""
     if capacity <= 0 or capacity % T:
         raise ValueError("capacity must contain a whole number of DSpark gate chunks")
@@ -313,11 +314,9 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
     if not 1 <= slots or not 1 <= workers_per_slot <= min(D, MOE_INTER) or min_copy_rows < 0:
         raise ValueError("invalid slot count, projection worker count, or copy threshold")
     grouped_cap = grouped_capacity(ranks, capacity, experts_per_rank, TOPK, min_copy_rows)
-    waves = max_foreign_waves(ranks, experts_per_rank, slots)
     slot_width = (slots + 15) // 16 * 16
     expert_width = (ranks * experts_per_rank + 15) // 16 * 16
     owner_width = (experts_per_rank + 15) // 16 * 16
-    slot_table_width = waves * slot_width
     home_bank = make_moonep_expert_bank(grouped_cap, experts_per_rank)
     slot_bank = make_moonep_expert_bank(grouped_cap, slots, weight_from_nd=True)
 
@@ -368,10 +367,11 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
         route_weights = pl.create_tensor([capacity, TOPK], dtype=pl.FP32)
         for child in pl.range(capacity // T):
             start = child * T
-            active = pl.cast(pl.max(0, pl.min(T, active_tokens - start)), pl.INT32)
-            gate(x_mixed[start:start + T], norm_w, gate_w, gate_bias, layer_id, active,
-                 tid2eid, input_ids[start:start + T], x_norm_i8[start:start + T], x_norm_scale[start:start + T],
-                 indices[start:start + T], route_weights[start:start + T])
+            if copy_inactive or start < active_tokens:
+                active = pl.cast(pl.max(0, pl.min(T, active_tokens - start)), pl.INT32)
+                gate(x_mixed[start:start + T], norm_w, gate_w, gate_bias, layer_id, active,
+                     tid2eid, input_ids[start:start + T], x_norm_i8[start:start + T], x_norm_scale[start:start + T],
+                     indices[start:start + T], route_weights[start:start + T])
 
         ordinals, prefix, prefix_done, hist_done = exchange_route_histogram(
             indices, active_tokens, hist, hist_signal, rank, epoch, reuse_ready, ranks, capacity, expert_width, TOPK,
@@ -380,45 +380,49 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
         shared_out = pl.create_tensor([capacity, D], dtype=pl.BF16)
         for child in pl.range(capacity // T):
             start = child * T
-            child_shared = pl.slice(shared_out, [T, D], [start, 0])
-            expert_shared(
-                x_norm_i8[start:start + T], x_norm_scale[start:start + T],
-                shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
-                shared_w2, shared_w2_scale, child_shared,
-            )
+            if copy_inactive or start < active_tokens:
+                child_shared = pl.slice(shared_out, [T, D], [start, 0])
+                expert_shared(
+                    x_norm_i8[start:start + T], x_norm_scale[start:start + T],
+                    shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
+                    shared_w2, shared_w2_scale, child_shared,
+                )
         shared_ready = pl.system.task_dummy(deps=[])
 
         allocation = pl.create_tensor([ranks, ranks, owner_width], dtype=pl.INT32)
         bases = pl.create_tensor([ranks, expert_width], dtype=pl.INT32)
-        slot_table = pl.create_tensor([ranks, slot_table_width], dtype=pl.INT32)
+        slot_table = pl.create_tensor([ranks, slot_width], dtype=pl.INT32)
         edges = pl.create_tensor([ranks, INDEX_WIDTH], dtype=pl.INT32)
         locations = pl.create_tensor([capacity, INDEX_WIDTH], dtype=pl.INT32)
-        locations, layout_done, locations_ready, edges_ready = plan_routes(
+        home_groups = pl.create_tensor([experts_per_rank, INDEX_WIDTH], dtype=pl.INT32)
+        locations, layout_done, locations_ready, edges_ready, any_borrow = plan_routes(
             indices, active_tokens, hist, ordinals, prefix, allocation, bases, slot_table, edges, locations,
             prefix_done, hist_done, rank, ranks, capacity, experts_per_rank, TOPK, slots, expert_width,
-            owner_width, slot_width, slot_table_width, grouped_cap, min_copy_rows,
+            owner_width, slot_width, grouped_cap, min_copy_rows, home_groups, False,
         )
         dispatched = dispatch_token_rows(
             x_norm_i8, x_norm_scale, route_weights, locations, active_tokens, edges, x_window, scale_window,
             x_signal, rank, epoch, locations_ready, edges_ready, ranks, grouped_cap, TOPK, D, SCALE_PAD,
         )
 
-        wave_summary = pl.create_tensor([1, INDEX_WIDTH], dtype=pl.INT32)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_active_waves", deps=[layout_done]):
-            # Each rank processes the maximum wave count over all destinations.
-            active_waves = pl.const(0, pl.INT32)
-            for planned_wave in pl.range(waves):
+        home_tids = pl.array.create(1, pl.TASK_ID)
+        home_tids[0] = layout_done
+        wave_limit = pl.cast(0, pl.INDEX)
+        if any_borrow != 0:
+            wave_summary = pl.create_tensor([1, INDEX_WIDTH], dtype=pl.INT32)
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_active_waves", deps=[layout_done]):
+                waves_tile = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
                 for destination in pl.range(ranks):
-                    if pl.read(slot_table, [destination, planned_wave * slot_width]) >= 0:
-                        active_waves = pl.cast(planned_wave + 1, pl.INT32)
-            waves_tile = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
-            pl.write(waves_tile, [0, 0], active_waves)
-            wave_summary = pl.store(waves_tile, [0, 0], wave_summary)
-
-        home_groups, home_ready = make_bank_groups(
-            allocation, bases, slot_table, rank, 0, layout_done, experts_per_rank, slot_width, width=experts_per_rank, home=True,
-        )
-        wave_limit = pl.cast(pl.read(wave_summary, [0, 0]), pl.INDEX)
+                    if pl.read(slot_table, [destination, 0]) >= 0:
+                        pl.write(waves_tile, [0, 0], pl.const(1, pl.INT32))
+                wave_summary = pl.store(waves_tile, [0, 0], wave_summary)
+            borrowed_home_ready = make_bank_groups(
+                allocation, bases, slot_table, home_groups, rank, 0, layout_done,
+                experts_per_rank, slot_width, width=experts_per_rank, home=True,
+            )
+            home_tids[0] = borrowed_home_ready
+            wave_limit = pl.cast(pl.read(wave_summary, [0, 0]), pl.INDEX)
+        home_ready = home_tids[0]
         push_done = pl.array.create(1, pl.TASK_ID)
         push_done[0] = layout_done
         home_done = pl.array.create(1, pl.TASK_ID)
@@ -428,7 +432,7 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
         # The first iteration also runs Home when there are no Slot waves.
         for wave in pl.range(pl.max(1, wave_limit)):
             with pl.scope():
-                ticket = pl.cast((epoch - 1) * waves + wave + 1, pl.INT32)
+                ticket = epoch
                 if wave < wave_limit:
                     for peer in pl.range(ranks):
                         if peer != rank:
@@ -477,8 +481,10 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
                             slot_table, w2_signal, rank, wave, ticket, layout_done,
                             experts_per_rank=experts_per_rank, slot_stride=slot_width,
                         )
-                        groups, groups_ready = make_bank_groups(
-                            allocation, bases, slot_table, rank, wave, layout_done, experts_per_rank, slot_width, width=slots, home=False,
+                        groups = pl.create_tensor([slots, INDEX_WIDTH], dtype=pl.INT32)
+                        groups_ready = make_bank_groups(
+                            allocation, bases, slot_table, groups, rank, wave, layout_done,
+                            experts_per_rank, slot_width, width=slots, home=False,
                         )
                         local_w1 = pl.create_tensor([slots, MOE_INTER, D], dtype=pl.INT8)
                         local_w3 = pl.create_tensor([slots, MOE_INTER, D], dtype=pl.INT8)
@@ -502,7 +508,7 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
                         )
                         released = release_weight_wave(
                             slot_table, consumed, rank, wave, ticket, wave_written, wave_written, wave_written,
-                            experts_per_rank=experts_per_rank, slot_stride=slot_width, wave_count=waves,
+                            experts_per_rank=experts_per_rank, slot_stride=slot_width, wave_count=1,
                         )
                         slot_done[0] = released
 
@@ -512,7 +518,7 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
         y_ready = exchange_ready(edges, y_signal, rank, epoch, edges_ready, all_y_written, ranks, True)
         ffn_out, combined_done = combine_routed_rows(
             locations, active_tokens, shared_out, ffn_out, y_window, rank, y_ready, locations_ready, shared_ready,
-            capacity, grouped_cap, TOPK, D, 2048,
+            capacity, grouped_cap, TOPK, D, 2048, copy_inactive=copy_inactive,
         )
         all_published = push_done[0]
         reads_and_puts_done = pl.system.task_dummy(deps=[combined_done, all_published])
@@ -525,8 +531,9 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
 def make_prefill_moonep_local(capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows):
     """Specialize the MoonEP layer for one local prefill wave capacity."""
     prefill_moonep_tile = make_moonep_prefill_tile(
-        capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows,
+        capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows, copy_inactive=False,
     )
+    id_tile = min(capacity, PREFILL_INPUT_ID_TILE)
     id_blocks = (capacity + INT64_PER_CACHE_LINE - 1) // INT64_PER_CACHE_LINE
 
     @pl.jit.inline(auto_scope=False)
@@ -581,65 +588,73 @@ def make_prefill_moonep_local(capacity, ranks, experts_per_rank, slots, workers_
         group_tokens: pl.Scalar[pl.INT32],
     ) -> pl.Tensor[[PREFILL_LOCAL_T_DYN, HC_MULT, D], pl.FP32]:
         """Run one local prefill layer in fixed-capacity MoonEP waves."""
+        local_rows = pl.tensor.dim(ffn_out_local, 0)
+        rank = pl.cast(my_rank, pl.INDEX)
+        tp_rank = rank % TP_SIZE
+        local_start = tp_rank * local_rows
+        rank_live_rows = pl.max(pl.cast(0, pl.INDEX), pl.min(local_rows, pl.cast(group_tokens, pl.INDEX) - local_start))
         with pl.scope():
             x_mixed_step = x_mixed_local
             post_ffn_step = post_ffn_local
             comb_ffn_step = comb_ffn_local
-            if group_tokens > 0:
+            if rank_live_rows > 0:
                 _hc_pre_prefill(
                     attn_out_local, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
                     x_mixed_step, post_ffn_step, comb_ffn_step,
                 )
 
-        local_rows = pl.tensor.dim(ffn_out_local, 0)
-        # Empty groups participate in each physical EP wave with zero active rows.
+        # All EP ranks participate in every physical wave.
         num_waves = (local_rows + capacity - 1) // capacity
         num_waves_i32 = pl.cast(num_waves, pl.INT32)
-        rank = pl.cast(my_rank, pl.INDEX)
         for wave in pl.range(num_waves):
             wave_i32 = pl.cast(wave, pl.INT32)
             moe_epoch = layer_id * num_waves_i32 + wave_i32 + pl.const(1, pl.INT32)
             with pl.scope():
                 ffn_out_step = ffn_out_local
-                local_wave_base = wave_i32 * capacity
-                wave_rows = pl.min(capacity, local_rows - local_wave_base)
-                if group_tokens <= 0:
-                    wave_rows = pl.cast(0, pl.INDEX)
+                local_wave_base = wave * capacity
+                wave_rows = pl.max(pl.cast(0, pl.INDEX), pl.min(capacity, rank_live_rows - local_wave_base))
                 wave_rows_i32 = pl.cast(wave_rows, pl.INT32)
 
                 x_mixed_wave = pl.create_tensor([capacity, D], dtype=pl.BF16)
-                with pl.spmd(capacity, name_hint="moonep_hidden_stage") as wave_ready_tid:
-                    token = pl.tile.get_block_idx()
-                    completed_epoch = pl.read(stage_token, [0])
-                    if completed_epoch >= 0:
-                        if token < wave_rows:
-                            hidden_token = local_wave_base + token
-                            x_mixed_row = x_mixed_local[hidden_token : hidden_token + 1, :]
-                            x_mixed_wave[token : token + 1, :] = x_mixed_row
-                        else:
-                            x_mixed_zero = pl.full([1, D], dtype=pl.BF16, value=0.0)
-                            x_mixed_wave[token : token + 1, :] = x_mixed_zero
-
-                input_id_count = pl.tensor.dim(input_ids_local, 0)
-                input_ids_rows = pl.reshape(input_ids_local, [input_id_count, 1])
                 input_ids_wave_rows = pl.create_tensor([capacity, 1], dtype=pl.INT64)
-                if wave_rows == capacity and capacity % INT64_PER_CACHE_LINE == 0:
-                    for token_block in pl.spmd(capacity // PREFILL_INPUT_ID_TILE, name_hint="moonep_ids_stage"):
-                        token0 = token_block * PREFILL_INPUT_ID_TILE
-                        local_token = local_wave_base + token0
-                        input_id_tile = input_ids_rows[local_token : local_token + PREFILL_INPUT_ID_TILE, 0:1]
-                        input_ids_wave_rows[token0 : token0 + PREFILL_INPUT_ID_TILE, 0:1] = input_id_tile
+                wave_ready = pl.array.create(1, pl.TASK_ID)
+                if wave_rows > 0:
+                    with pl.spmd(capacity, name_hint="moonep_hidden_stage") as hidden_ready:
+                        hidden_row = pl.tile.get_block_idx()
+                        stage_epoch = pl.read(stage_token, [0])
+                        if stage_epoch >= 0:
+                            if hidden_row < wave_rows:
+                                hidden_token = local_wave_base + hidden_row
+                                x_mixed_row = x_mixed_local[hidden_token : hidden_token + 1, :]
+                                x_mixed_wave[hidden_row : hidden_row + 1, :] = x_mixed_row
+                            else:
+                                x_mixed_zero = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                                x_mixed_wave[hidden_row : hidden_row + 1, :] = x_mixed_zero
+                    wave_ready[0] = hidden_ready
+                    input_id_count = pl.tensor.dim(input_ids_local, 0)
+                    input_ids_rows = pl.reshape(input_ids_local, [input_id_count, 1])
+                    if wave_rows == capacity and capacity % INT64_PER_CACHE_LINE == 0:
+                        for id_block in pl.spmd(capacity // id_tile, name_hint="moonep_ids_stage"):
+                            token0 = id_block * id_tile
+                            source0 = local_wave_base + token0
+                            input_id_tile = input_ids_rows[source0 : source0 + id_tile, 0:1]
+                            input_ids_wave_rows[token0 : token0 + id_tile, 0:1] = input_id_tile
+                    else:
+                        for tail_block in pl.spmd(id_blocks, name_hint="moonep_ids_stage_tail"):
+                            token_begin = tail_block * INT64_PER_CACHE_LINE
+                            for token_offset in pl.range(INT64_PER_CACHE_LINE):
+                                tail_token = token_begin + token_offset
+                                input_id = pl.cast(0, pl.INT64)
+                                if tail_token < wave_rows:
+                                    input_id = pl.read(input_ids_rows, [local_wave_base + tail_token, 0])
+                                if tail_token < capacity:
+                                    pl.write(input_ids_wave_rows, [tail_token, 0], input_id)
                 else:
-                    for token_block in pl.spmd(id_blocks, name_hint="moonep_ids_stage_tail"):
-                        token_begin = token_block * INT64_PER_CACHE_LINE
-                        for token_offset in pl.range(INT64_PER_CACHE_LINE):
-                            token = token_begin + token_offset
-                            input_id = pl.cast(0, pl.INT64)
-                            if token < wave_rows:
-                                local_token = local_wave_base + token
-                                input_id = pl.read(input_ids_rows, [local_token, 0])
-                            if token < capacity:
-                                pl.write(input_ids_wave_rows, [token, 0], input_id)
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_wave_ready") as empty_ready:
+                        empty_epoch = pl.read(stage_token, [0])
+                        pl.write(input_ids_wave_rows, [0, 0], pl.cast(empty_epoch, pl.INT64))
+                    wave_ready[0] = empty_ready
+                wave_ready_tid = wave_ready[0]
                 input_ids_wave = pl.reshape(input_ids_wave_rows, [capacity])
 
                 if wave_rows == capacity:
@@ -657,7 +672,7 @@ def make_prefill_moonep_local(capacity, ranks, experts_per_rank, slots, workers_
                 )
                 output_tids = pl.array.create(1, pl.TASK_ID)
                 output_tids[0] = combined_done
-                if wave_rows < capacity:
+                if wave_rows > 0 and wave_rows < capacity:
                     with pl.spmd(capacity, name_hint="moonep_output_store_tail", deps=[combined_done]) as output_store_tail_tid:
                         token = pl.tile.get_block_idx()
                         if token < wave_rows:
@@ -677,7 +692,7 @@ def make_prefill_moonep_local(capacity, ranks, experts_per_rank, slots, workers_
             if group_tokens > 0:
                 hc_post(
                     ffn_out_local, attn_out_local, post_ffn_local, comb_ffn_local,
-                    x_hc_local, pl.const(-1, pl.INT32), T_TILE=16,
+                    x_hc_local, pl.cast(rank_live_rows, pl.INT32), T_TILE=16,
                 )
         return x_hc_local
 
