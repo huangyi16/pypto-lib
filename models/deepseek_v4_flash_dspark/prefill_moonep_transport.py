@@ -106,19 +106,15 @@ def combine_routed_rows(
     y_window: pld.DistributedTensor, rank: pl.Scalar[pl.INDEX],
     y_ready: pl.Scalar[pl.TASK_ID], locations_done: pl.Scalar[pl.TASK_ID], shared_ready: pl.Scalar[pl.TASK_ID],
     capacity: pl.constexpr, grouped_cap: pl.constexpr, topk: pl.constexpr,
-    hidden: pl.constexpr, column_tile: pl.constexpr = 2048, copy_inactive: pl.constexpr = True,
+    hidden: pl.constexpr, column_tile: pl.constexpr = 2048,
 ):
     with pl.spmd(ROW_WORKERS, name_hint="moonep_combine_rows", deps=[y_ready, locations_done, shared_ready]) as combined:
         worker = pl.tile.get_block_idx()
-        if copy_inactive:
-            combine_rows = pl.const(capacity, pl.INDEX)
-        else:
-            combine_rows = pl.cast(active_tokens, pl.INDEX)
-        for work in pl.range(worker, combine_rows * (hidden // column_tile), ROW_WORKERS):
+        for work in pl.range(worker, capacity * (hidden // column_tile), ROW_WORKERS):
             token = work // (hidden // column_tile)
             col = work % (hidden // column_tile) * column_tile
             shared = pl.load(shared_out, [token, col], [1, column_tile])
-            if not copy_inactive or token < pl.cast(active_tokens, pl.INDEX):
+            if token < pl.cast(active_tokens, pl.INDEX):
                 total = pl.cast(shared, pl.FP32)
                 for k in pl.range(topk):
                     address = pl.cast(pl.read(locations, [token, k]), pl.INDEX)
