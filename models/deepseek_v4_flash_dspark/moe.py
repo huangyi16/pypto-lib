@@ -125,7 +125,8 @@ PREFILL_D_OUT_TILE = 256
 PREFILL_QUANT_TILE = 512
 PREFILL_D_OUT_ACT_TILE = 512
 PREFILL_W2_INNER = 1
-PREFILL_W2_ACT_INNER = 1
+PREFILL_W2_ACT_INNER = 4
+assert D % (PREFILL_W2_ACT_INNER * PREFILL_D_OUT_ACT_TILE) == 0
 PREFILL_MOE_SCALE_PAD = 16
 PREFILL_MOE_EXPERT_SCALE_PAD = 16
 PREFILL_MOE_ROUTE_MAP_PAD = 16
@@ -1161,20 +1162,21 @@ def prefill_moe_dispatch(
             active_tokens = pl.cast(0, pl.INDEX)
         if active_tokens > PREFILL_MOE_T_TILE:
             active_tokens = pl.cast(PREFILL_MOE_T_TILE, pl.INDEX)
-        scale_row = pl.tile.full([1, PREFILL_MOE_SEND_SCALE_PAD], dtype=pl.FP32, value=0.0)
-        token_scales = pl.tile.load(token_scales_row, [0, 0], [1, PREFILL_MOE_T_TILE])
-        route_weights = pl.tile.load(weights, [0, 0], [PREFILL_MOE_T_TILE, 8], valid_shape=[PREFILL_MOE_T_TILE, TOPK])
-        for token in pl.range(pack_block, active_tokens, PREFILL_SOURCE_PACK_BLOCKS):
-            route_map = pl.tile.load(route_to_packed_out, [token * TOPK, 0], [TOPK, PREFILL_MOE_ROUTE_MAP_PAD])
-            hidden_row = x_norm_i8[token:token + 1, :]
-            token_scale = pl.tile.read(token_scales, [0, token])
-            for topk in pl.range(TOPK):
-                packed_slot = pl.tile.read(route_map, [topk, 0])
-                packed_row = pl.cast(packed_slot, pl.INDEX)
-                x_send[packed_row:packed_row + 1, :] = hidden_row
-                pl.tile.write(scale_row, [0, 0], token_scale)
-                pl.tile.write(scale_row, [0, 1], pl.tile.read(route_weights, [token, topk]))
-                pl.tile.store(scale_row, [packed_row, 0], scale_send)
+        if active_tokens > 0:
+            scale_row = pl.tile.full([1, PREFILL_MOE_SEND_SCALE_PAD], dtype=pl.FP32, value=0.0)
+            token_scales = pl.tile.load(token_scales_row, [0, 0], [1, PREFILL_MOE_T_TILE])
+            route_weights = pl.tile.load(weights, [0, 0], [PREFILL_MOE_T_TILE, 8], valid_shape=[PREFILL_MOE_T_TILE, TOPK])
+            for token in pl.range(pack_block, active_tokens, PREFILL_SOURCE_PACK_BLOCKS):
+                route_map = pl.tile.load(route_to_packed_out, [token * TOPK, 0], [TOPK, PREFILL_MOE_ROUTE_MAP_PAD])
+                hidden_row = x_norm_i8[token:token + 1, :]
+                token_scale = pl.tile.read(token_scales, [0, token])
+                for topk in pl.range(TOPK):
+                    packed_slot = pl.tile.read(route_map, [topk, 0])
+                    packed_row = pl.cast(packed_slot, pl.INDEX)
+                    x_send[packed_row:packed_row + 1, :] = hidden_row
+                    pl.tile.write(scale_row, [0, 0], token_scale)
+                    pl.tile.write(scale_row, [0, 1], pl.tile.read(route_weights, [token, topk]))
+                    pl.tile.store(scale_row, [packed_row, 0], scale_send)
 
     with pl.at(
         level=pl.Level.CORE_GROUP,
@@ -1447,18 +1449,17 @@ def prefill_moe_combine(
         deps=[reverse_exchange_tid],
     ) as finalize_tid:
         token0 = pl.tile.get_block_idx() * PREFILL_MOE_FINALIZE_TOKEN_TILE
-        for lane in pl.range(PREFILL_MOE_FINALIZE_TOKEN_TILE):
-            token = token0 + lane
-            if token < active_tokens:
-                acc = pl.cast(shared_y[token : token + 1, :], pl.FP32)
-                for topk in pl.range(TOPK):
-                    route = token * TOPK + topk
-                    return_row = pl.cast(pl.read(route_to_packed, [route, 1]), pl.INDEX)
-                    route_y = pl.cast(reverse_target[return_row : return_row + 1, 0:D], pl.FP32)
-                    acc = pl.add(acc, route_y)
-                ffn_out[token : token + 1, :] = pl.cast(acc, pl.BF16, mode="rint")
-            else:
-                ffn_out[token : token + 1, :] = shared_y[token : token + 1, :]
+        if token0 < active_tokens:
+            for lane in pl.range(PREFILL_MOE_FINALIZE_TOKEN_TILE):
+                token = token0 + lane
+                if token < active_tokens:
+                    acc = pl.cast(shared_y[token : token + 1, :], pl.FP32)
+                    for topk in pl.range(TOPK):
+                        route = token * TOPK + topk
+                        return_row = pl.cast(pl.read(route_to_packed, [route, 1]), pl.INDEX)
+                        route_y = pl.cast(reverse_target[return_row : return_row + 1, 0:D], pl.FP32)
+                        acc = pl.add(acc, route_y)
+                    ffn_out[token : token + 1, :] = pl.cast(acc, pl.BF16, mode="rint")
 
     return finalize_tid
 
@@ -1503,26 +1504,28 @@ def prefill_moe_tile(
     indices = pl.create_tensor([PREFILL_MOE_T_TILE, TOPK], dtype=pl.INT32)
     weights = pl.create_tensor([PREFILL_MOE_T_TILE, TOPK], dtype=pl.FP32)
     shared_out = pl.create_tensor([PREFILL_MOE_T_TILE, D], dtype=pl.BF16)
+    active_tokens = pl.max(pl.cast(0, pl.INDEX), pl.min(PREFILL_MOE_T_TILE, pl.cast(num_tokens, pl.INDEX)))
     for child in pl.range(PREFILL_MOE_T_TILE // T):
         child_base = child * T
-        child_rows = pl.min(T, pl.max(pl.cast(num_tokens, pl.INDEX) - child_base, 0))
-        child_tokens = pl.cast(child_rows, pl.INT32)
-        child_x = pl.slice(x_mixed, [T, D], [child_base, 0])
-        child_ids = pl.slice(input_ids, [T], [child_base])
-        child_x_i8 = pl.slice(x_norm_i8, [T, D], [child_base, 0])
-        child_scale = pl.slice(x_norm_scale, [T, 1], [child_base, 0])
-        child_indices = pl.slice(indices, [T, TOPK], [child_base, 0])
-        child_weights = pl.slice(weights, [T, TOPK], [child_base, 0])
-        child_shared = pl.slice(shared_out, [T, D], [child_base, 0])
-        gate(
-            child_x, norm_w, gate_w, gate_bias, layer_id, child_tokens,
-            tid2eid, child_ids, child_x_i8, child_scale, child_indices, child_weights,
-        )
-        expert_shared(
-            child_x_i8, child_scale,
-            shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
-            shared_w2, shared_w2_scale, child_shared,
-        )
+        if child_base < active_tokens:
+            child_rows = pl.min(T, active_tokens - child_base)
+            child_tokens = pl.cast(child_rows, pl.INT32)
+            child_x = pl.slice(x_mixed, [T, D], [child_base, 0])
+            child_ids = pl.slice(input_ids, [T], [child_base])
+            child_x_i8 = pl.slice(x_norm_i8, [T, D], [child_base, 0])
+            child_scale = pl.slice(x_norm_scale, [T, 1], [child_base, 0])
+            child_indices = pl.slice(indices, [T, TOPK], [child_base, 0])
+            child_weights = pl.slice(weights, [T, TOPK], [child_base, 0])
+            child_shared = pl.slice(shared_out, [T, D], [child_base, 0])
+            gate(
+                child_x, norm_w, gate_w, gate_bias, layer_id, child_tokens,
+                tid2eid, child_ids, child_x_i8, child_scale, child_indices, child_weights,
+            )
+            expert_shared(
+                child_x_i8, child_scale,
+                shared_w1, shared_w1_scale, shared_w3, shared_w3_scale,
+                shared_w2, shared_w2_scale, child_shared,
+            )
 
     expert_counts = pl.create_tensor([N_LOCAL, 1], dtype=pl.INT32)
     recv_expert_counts = pl.create_tensor([N_RANKS, N_LOCAL], dtype=pl.INT32, manual_dep=True)
@@ -1597,14 +1600,18 @@ def prefill_moe_local(
     group_tokens: pl.Scalar[pl.INT32],
 ) -> pl.Tensor[[PREFILL_LOCAL_T_DYN, HC_MULT, D], pl.FP32]:
     """Run one local prefill MoE layer."""
+    local_rows = pl.tensor.dim(ffn_out_local, 0)
+    rank = pl.cast(my_rank, pl.INDEX)
+    tp_rank = rank % TP_SIZE
+    local_start = tp_rank * local_rows
+    rank_live_rows = pl.max(pl.cast(0, pl.INDEX), pl.min(local_rows, pl.cast(group_tokens, pl.INDEX) - local_start))
     with pl.scope():
         x_mixed_step = x_mixed_local
         post_ffn_step = post_ffn_local
         comb_ffn_step = comb_ffn_local
-        if group_tokens > 0:
+        if rank_live_rows > 0:
             _hc_pre_prefill(attn_out_local, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, x_mixed_step, post_ffn_step, comb_ffn_step)
 
-    local_rows = pl.tensor.dim(ffn_out_local, 0)
     # Every EP rank participates in every physical wave, including empty groups.
     num_waves = (local_rows + PREFILL_MOE_T_TILE - 1) // PREFILL_MOE_T_TILE
     num_waves_i32 = pl.cast(num_waves, pl.INT32)
@@ -1613,46 +1620,53 @@ def prefill_moe_local(
         moe_epoch = layer_id * num_waves_i32 + wave_i32 + pl.const(1, pl.INT32)
         with pl.scope():
             ffn_out_step = ffn_out_local
-            local_wave_base = wave_i32 * PREFILL_MOE_T_TILE
-            # Physical rows in the fixed-capacity wave.
-            wave_rows = pl.min(PREFILL_MOE_T_TILE, local_rows - local_wave_base)
-            if group_tokens <= 0:
-                wave_rows = pl.cast(0, pl.INDEX)
+            local_wave_base = wave * PREFILL_MOE_T_TILE
+            # Live logical rows owned by this rank in the fixed-capacity wave.
+            wave_rows = pl.max(pl.cast(0, pl.INDEX), pl.min(PREFILL_MOE_T_TILE, rank_live_rows - local_wave_base))
             wave_rows_i32 = pl.cast(wave_rows, pl.INT32)
 
             x_mixed_wave = pl.create_tensor([PREFILL_MOE_T_TILE, D], dtype=pl.BF16)
-            with pl.spmd(PREFILL_MOE_T_TILE, name_hint="prefill_moe_hidden_stage") as wave_ready_tid:
-                token = pl.tile.get_block_idx()
-                completed_epoch = pl.read(stage_token, [0])
-                if completed_epoch >= 0:
-                    if token < wave_rows:
-                        hidden_token = local_wave_base + token
-                        x_mixed_row = x_mixed_local[hidden_token : hidden_token + 1, :]
-                        x_mixed_wave[token : token + 1, :] = x_mixed_row
-                    else:
-                        x_mixed_zero = pl.full([1, D], dtype=pl.BF16, value=0.0)
-                        x_mixed_wave[token : token + 1, :] = x_mixed_zero
-
-            input_id_count = pl.tensor.dim(input_ids_local, 0)
-            input_ids_rows = pl.reshape(input_ids_local, [input_id_count, 1])
             input_ids_wave_rows = pl.create_tensor([PREFILL_MOE_T_TILE, 1], dtype=pl.INT64)
-            if wave_rows == PREFILL_MOE_T_TILE and PREFILL_MOE_T_TILE % INT64_PER_CACHE_LINE == 0:
-                for token_block in pl.spmd(PREFILL_MOE_T_TILE // PREFILL_INPUT_ID_TILE, name_hint="prefill_moe_ids_stage"):
-                    token0 = token_block * PREFILL_INPUT_ID_TILE
-                    local_token = local_wave_base + token0
-                    input_id_tile = input_ids_rows[local_token : local_token + PREFILL_INPUT_ID_TILE, 0:1]
-                    input_ids_wave_rows[token0 : token0 + PREFILL_INPUT_ID_TILE, 0:1] = input_id_tile
-            else:
-                for token_block in pl.spmd((PREFILL_MOE_T_TILE + INT64_PER_CACHE_LINE - 1) // INT64_PER_CACHE_LINE, name_hint="prefill_moe_ids_stage_tail"):
-                    token_begin = token_block * INT64_PER_CACHE_LINE
-                    for token_offset in pl.range(INT64_PER_CACHE_LINE):
-                        token = token_begin + token_offset
-                        input_id = pl.cast(0, pl.INT64)
+            wave_ready = pl.array.create(1, pl.TASK_ID)
+            if wave_rows > 0:
+                with pl.spmd(PREFILL_MOE_T_TILE, name_hint="prefill_moe_hidden_stage") as hidden_ready:
+                    token = pl.tile.get_block_idx()
+                    completed_epoch = pl.read(stage_token, [0])
+                    if completed_epoch >= 0:
                         if token < wave_rows:
-                            local_token = local_wave_base + token
-                            input_id = pl.read(input_ids_rows, [local_token, 0])
-                        if token < PREFILL_MOE_T_TILE:
-                            pl.write(input_ids_wave_rows, [token, 0], input_id)
+                            hidden_token = local_wave_base + token
+                            x_mixed_row = x_mixed_local[hidden_token : hidden_token + 1, :]
+                            x_mixed_wave[token : token + 1, :] = x_mixed_row
+                        else:
+                            x_mixed_zero = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                            x_mixed_wave[token : token + 1, :] = x_mixed_zero
+                wave_ready[0] = hidden_ready
+
+                input_id_count = pl.tensor.dim(input_ids_local, 0)
+                input_ids_rows = pl.reshape(input_ids_local, [input_id_count, 1])
+                if wave_rows == PREFILL_MOE_T_TILE and PREFILL_MOE_T_TILE % INT64_PER_CACHE_LINE == 0:
+                    for token_block in pl.spmd(PREFILL_MOE_T_TILE // PREFILL_INPUT_ID_TILE, name_hint="prefill_moe_ids_stage"):
+                        token0 = token_block * PREFILL_INPUT_ID_TILE
+                        local_token = local_wave_base + token0
+                        input_id_tile = input_ids_rows[local_token : local_token + PREFILL_INPUT_ID_TILE, 0:1]
+                        input_ids_wave_rows[token0 : token0 + PREFILL_INPUT_ID_TILE, 0:1] = input_id_tile
+                else:
+                    for token_block in pl.spmd((PREFILL_MOE_T_TILE + INT64_PER_CACHE_LINE - 1) // INT64_PER_CACHE_LINE, name_hint="prefill_moe_ids_stage_tail"):
+                        token_begin = token_block * INT64_PER_CACHE_LINE
+                        for token_offset in pl.range(INT64_PER_CACHE_LINE):
+                            token = token_begin + token_offset
+                            input_id = pl.cast(0, pl.INT64)
+                            if token < wave_rows:
+                                local_token = local_wave_base + token
+                                input_id = pl.read(input_ids_rows, [local_token, 0])
+                            if token < PREFILL_MOE_T_TILE:
+                                pl.write(input_ids_wave_rows, [token, 0], input_id)
+            else:
+                with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_moe_wave_ready") as empty_ready:
+                    empty_epoch = pl.read(stage_token, [0])
+                    pl.write(input_ids_wave_rows, [0, 0], pl.cast(empty_epoch, pl.INT64))
+                wave_ready[0] = empty_ready
+            wave_ready_tid = wave_ready[0]
             input_ids_wave = pl.reshape(input_ids_wave_rows, [PREFILL_MOE_T_TILE])
 
             if wave_rows == PREFILL_MOE_T_TILE:
@@ -1673,7 +1687,7 @@ def prefill_moe_local(
             )
             output_tids = pl.array.create(1, pl.TASK_ID)
             output_tids[0] = completion_tid
-            if wave_rows < PREFILL_MOE_T_TILE:
+            if wave_rows > 0 and wave_rows < PREFILL_MOE_T_TILE:
                 with pl.spmd(PREFILL_MOE_T_TILE, name_hint="prefill_moe_output_store_tail", deps=[completion_tid]) as output_store_tail_tid:
                     token = pl.tile.get_block_idx()
                     if token < wave_rows:
@@ -1716,7 +1730,10 @@ def prefill_moe_local(
 
     with pl.scope():
         if group_tokens > 0:
-            hc_post(ffn_out_local, attn_out_local, post_ffn_local, comb_ffn_local, x_hc_local, pl.const(-1, pl.INT32), T_TILE=16)
+            hc_post(
+                ffn_out_local, attn_out_local, post_ffn_local, comb_ffn_local,
+                x_hc_local, pl.cast(rank_live_rows, pl.INT32), T_TILE=16,
+            )
     return x_hc_local
 
 
