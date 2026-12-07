@@ -393,7 +393,7 @@ def make_moonep_prefill_tile(
         edges = pl.create_tensor([ranks, INDEX_WIDTH], dtype=pl.INT32)
         locations = pl.create_tensor([capacity, INDEX_WIDTH], dtype=pl.INT32)
         home_groups = pl.create_tensor([experts_per_rank, INDEX_WIDTH], dtype=pl.INT32)
-        locations, layout_done, locations_ready, edges_ready, any_borrow = plan_routes(
+        locations, layout_done, locations_ready, edges_ready, slot_ready, any_borrow = plan_routes(
             indices, active_tokens, hist, ordinals, prefix, allocation, bases, slot_table, edges, locations,
             prefix_done, hist_done, rank, ranks, capacity, experts_per_rank, TOPK, slots, expert_width,
             owner_width, slot_width, grouped_cap, min_copy_rows, home_groups, False, max_donor_fanout,
@@ -408,7 +408,7 @@ def make_moonep_prefill_tile(
         wave_limit = pl.cast(0, pl.INDEX)
         if any_borrow != 0:
             wave_summary = pl.create_tensor([1, INDEX_WIDTH], dtype=pl.INT32)
-            with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_active_waves", deps=[layout_done]):
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_active_waves", deps=[slot_ready]):
                 waves_tile = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
                 for destination in pl.range(ranks):
                     if pl.read(slot_table, [destination, 0]) >= 0:
@@ -422,7 +422,7 @@ def make_moonep_prefill_tile(
             wave_limit = pl.cast(pl.read(wave_summary, [0, 0]), pl.INDEX)
         home_ready = home_tids[0]
         push_done = pl.array.create(1, pl.TASK_ID)
-        push_done[0] = layout_done
+        push_done[0] = slot_ready
         home_done = pl.array.create(1, pl.TASK_ID)
         home_done[0] = dispatched
         slot_done = pl.array.create(1, pl.TASK_ID)
@@ -431,13 +431,14 @@ def make_moonep_prefill_tile(
         for wave in pl.range(pl.max(1, wave_limit)):
             with pl.scope():
                 ticket = epoch
+                weight_tids = pl.array.create(2, pl.TASK_ID)
                 if wave < wave_limit:
                     for peer in pl.range(ranks):
                         if peer != rank:
                             peer_first_expert = pl.read(slot_table, [peer, wave * slot_width])
                             if peer_first_expert >= 0 and peer_first_expert // experts_per_rank == rank:
                                 slot_reuse = wait_slot_reuse(
-                                    slot_table, consumed, rank, peer, wave, ticket, layout_done,
+                                    slot_table, consumed, rank, peer, wave, ticket, slot_ready,
                                     experts_per_rank=experts_per_rank, slot_stride=slot_width,
                                 )
                                 sent1 = push_projection(
@@ -461,6 +462,19 @@ def make_moonep_prefill_tile(
                                 pushes = pl.system.task_dummy(deps=[prev_push, published])
                                 push_done[0] = pushes
 
+                    first_slot = pl.read(slot_table, [rank, wave * slot_width])
+                    if first_slot >= 0:
+                        arrived13 = wait_weight_wave(
+                            slot_table, w13_signal, rank, wave, ticket, slot_ready,
+                            experts_per_rank=experts_per_rank, slot_stride=slot_width,
+                        )
+                        arrived2 = wait_weight_wave(
+                            slot_table, w2_signal, rank, wave, ticket, slot_ready,
+                            experts_per_rank=experts_per_rank, slot_stride=slot_width,
+                        )
+                        weight_tids[0] = arrived13
+                        weight_tids[1] = arrived2
+
                 if wave == 0:
                     home_written = home_bank(
                         x_window, scale_window, home_groups, y_window, routed_w1, routed_w1_scale,
@@ -472,14 +486,8 @@ def make_moonep_prefill_tile(
                 if wave < wave_limit:
                     my_first_expert = pl.read(slot_table, [rank, wave * slot_width])
                     if my_first_expert >= 0:
-                        w13_ready = wait_weight_wave(
-                            slot_table, w13_signal, rank, wave, ticket, layout_done,
-                            experts_per_rank=experts_per_rank, slot_stride=slot_width,
-                        )
-                        w2_ready = wait_weight_wave(
-                            slot_table, w2_signal, rank, wave, ticket, layout_done,
-                            experts_per_rank=experts_per_rank, slot_stride=slot_width,
-                        )
+                        w13_ready = weight_tids[0]
+                        w2_ready = weight_tids[1]
                         groups = pl.create_tensor([slots, INDEX_WIDTH], dtype=pl.INT32)
                         groups_ready = make_bank_groups(
                             allocation, bases, slot_table, groups, rank, wave, layout_done,
