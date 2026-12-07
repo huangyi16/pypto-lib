@@ -137,6 +137,8 @@ def _add_prefill_ep_options(parser):
     parser.add_argument("--moonep-slots", type=int, default=env.get("PYPTO_DSPARK_MOONEP_SLOTS", "2"))
     parser.add_argument("--moonep-workers-per-slot", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_WORKERS_PER_SLOT", "2"))
+    parser.add_argument("--moonep-max-donor-fanout", type=int,
+                        default=env.get("PYPTO_DSPARK_MOONEP_MAX_DONOR_FANOUT", "2"))
 
 
 _ep_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -154,6 +156,7 @@ if PREFILL_EP_BACKEND == "moonep":
     prefill_moonep_local = make_prefill_moonep_local(
         PREFILL_MOE_T_TILE, N_RANKS, N_LOCAL, _ep_options.moonep_slots,
         _ep_options.moonep_workers_per_slot, _ep_options.moonep_min_copy_rows,
+        _ep_options.moonep_max_donor_fanout,
     )
 
 

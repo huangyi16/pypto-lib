@@ -303,14 +303,16 @@ def make_bank_groups(
     return ready
 
 
-def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers_per_slot=4, min_copy_rows=0):
+def make_moonep_prefill_tile(
+    capacity, ranks, experts_per_rank, slots=4, workers_per_slot=4, min_copy_rows=0, max_donor_fanout=2,
+):
     """Specialize both physical expert banks and the direct-address receive windows."""
     if capacity <= 0 or capacity % T:
         raise ValueError("capacity must contain a whole number of DSpark gate chunks")
     if (ranks, experts_per_rank) != (N_RANKS, N_LOCAL):
         raise ValueError("expert geometry must match the configured DSpark gate")
-    if not 1 <= slots or not 1 <= workers_per_slot <= min(D, MOE_INTER) or min_copy_rows < 0:
-        raise ValueError("invalid slot count, projection worker count, or copy threshold")
+    if not 1 <= slots or not 1 <= workers_per_slot <= min(D, MOE_INTER) or min_copy_rows < 0 or max_donor_fanout < 1:
+        raise ValueError("invalid slot count, projection worker count, copy threshold, or donor fanout")
     grouped_cap = grouped_capacity(ranks, capacity, experts_per_rank, TOPK, min_copy_rows)
     slot_width = (slots + 15) // 16 * 16
     expert_width = (ranks * experts_per_rank + 15) // 16 * 16
@@ -394,7 +396,7 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
         locations, layout_done, locations_ready, edges_ready, any_borrow = plan_routes(
             indices, active_tokens, hist, ordinals, prefix, allocation, bases, slot_table, edges, locations,
             prefix_done, hist_done, rank, ranks, capacity, experts_per_rank, TOPK, slots, expert_width,
-            owner_width, slot_width, grouped_cap, min_copy_rows, home_groups, False,
+            owner_width, slot_width, grouped_cap, min_copy_rows, home_groups, False, max_donor_fanout,
         )
         dispatched = dispatch_token_rows(
             x_norm_i8, x_norm_scale, route_weights, locations, active_tokens, edges, x_window, scale_window,
@@ -446,9 +448,10 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
                                     routed_w3, routed_w3_scale, slot_table, slot_w3, slot_s3, rank, peer, wave,
                                     slot_reuse, experts_per_rank, slots, slot_width, MOE_INTER, D, MOE_INTER, workers_per_slot, 64,
                                 )
+                                w13_pushed = pl.system.task_dummy(deps=[sent1, sent3])
                                 sent2 = push_projection(
                                     routed_w2, routed_w2_scale, slot_table, slot_w2, slot_s2, rank, peer, wave,
-                                    slot_reuse, experts_per_rank, slots, slot_width, D, MOE_INTER, D, workers_per_slot, 64,
+                                    w13_pushed, experts_per_rank, slots, slot_width, D, MOE_INTER, D, workers_per_slot, 64,
                                 )
                                 published = publish_weight_wave(
                                     slot_table, w13_signal, w2_signal, rank, peer, wave, ticket, sent1, sent3, sent2,
@@ -486,17 +489,15 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
                         local_w3 = pl.create_tensor([slots, MOE_INTER, D], dtype=pl.INT8)
                         local_w2 = pl.create_tensor([slots, D, MOE_INTER], dtype=pl.INT8)
                         prev_slot = slot_done[0]
-                        w13_stage_dep = pl.system.task_dummy(deps=[w13_ready, prev_slot])
-                        w2_stage_dep = pl.system.task_dummy(deps=[w2_ready, prev_slot])
                         w1_staged = stage_slot_projection(
-                            slot_w1, local_w1, slot_table, rank, wave, w13_stage_dep, slots, slot_width, MOE_INTER, D, 8, 16,
+                            slot_w1, local_w1, slot_table, rank, wave, w13_ready, slots, slot_width, MOE_INTER, D, 8, 16,
                         )
                         w3_staged = stage_slot_projection(
-                            slot_w3, local_w3, slot_table, rank, wave, w13_stage_dep, slots, slot_width, MOE_INTER, D, 8, 16,
+                            slot_w3, local_w3, slot_table, rank, wave, w13_ready, slots, slot_width, MOE_INTER, D, 8, 16,
                         )
                         w13_staged = pl.system.task_dummy(deps=[w1_staged, w3_staged])
                         w2_staged = stage_slot_projection(
-                            slot_w2, local_w2, slot_table, rank, wave, w2_stage_dep, slots, slot_width, D, MOE_INTER, 8, 32,
+                            slot_w2, local_w2, slot_table, rank, wave, w2_ready, slots, slot_width, D, MOE_INTER, 8, 32,
                         )
                         wave_written = slot_bank(
                             x_window, scale_window, groups, y_window, local_w1, slot_s1, local_w3, slot_s3, local_w2, slot_s2,
@@ -524,10 +525,12 @@ def make_moonep_prefill_tile(capacity, ranks, experts_per_rank, slots=4, workers
     return prefill_moonep_tile
 
 
-def make_prefill_moonep_local(capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows):
+def make_prefill_moonep_local(
+    capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows, max_donor_fanout=2,
+):
     """Specialize the MoonEP layer for one local prefill wave capacity."""
     prefill_moonep_tile = make_moonep_prefill_tile(
-        capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows,
+        capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows, max_donor_fanout,
     )
     id_tile = min(capacity, PREFILL_INPUT_ID_TILE)
     id_blocks = (capacity + INT64_PER_CACHE_LINE - 1) // INT64_PER_CACHE_LINE
@@ -714,11 +717,11 @@ def clear_moonep_signals(
     return cleared_tid
 
 
-def _make_layer(slots, workers_per_slot, min_copy_rows):
+def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2):
     ranks = N_RANKS
     expert_width = (N_EXPERTS_GLOBAL + 15) // 16 * 16
     grouped_cap = grouped_capacity(ranks, T, N_LOCAL, TOPK, min_copy_rows)
-    tile = make_moonep_prefill_tile(T, ranks, N_LOCAL, slots, workers_per_slot, min_copy_rows)
+    tile = make_moonep_prefill_tile(T, ranks, N_LOCAL, slots, workers_per_slot, min_copy_rows, max_donor_fanout)
 
     @pl.jit
     def moonep_layer(
@@ -954,6 +957,7 @@ def main():
     parser.add_argument("--min-copy-rows", type=int, default=0)
     parser.add_argument("--slots", type=int, default=4)
     parser.add_argument("--workers-per-slot", type=int, default=2)
+    parser.add_argument("--max-donor-fanout", type=int, default=2)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--sim", action="store_true")
     parser.add_argument("--bench-rounds", type=int, default=0)
@@ -974,7 +978,7 @@ def main():
     specs = build_moonep_specs(args.layer_id, args.num_tokens, args.routing)
     specs.append(ScalarSpec("epoch_base", torch.int32, 1, compile_runtime=True, benchmark_step=MOE_ROUNDS))
     result = run(
-        fn=_make_layer(args.slots, args.workers_per_slot, args.min_copy_rows),
+        fn=_make_layer(args.slots, args.workers_per_slot, args.min_copy_rows, args.max_donor_fanout),
         specs=specs, golden_fn=golden_moe_rounds, compile_only=args.compile_only,
         compare_fn={"x_next": ratio_reldiff(diff_thd=3e-3, pct_thd=0.05)},
         config=dict(backend_type=args.platform, execution_mode=args.sim, ring_heap=MOE_RING_HEAP,

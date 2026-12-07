@@ -101,7 +101,7 @@ def plan_routes(
     ranks: pl.constexpr, capacity: pl.constexpr, experts_per_rank: pl.constexpr, topk: pl.constexpr, slots: pl.constexpr,
     expert_width: pl.constexpr, owner_width: pl.constexpr, slot_table_width: pl.constexpr,
     grouped_cap: pl.constexpr, min_copy_rows: pl.constexpr, home_groups: pl.Tensor,
-    materialize_identity: pl.constexpr = False,
+    materialize_identity: pl.constexpr = False, max_donor_fanout: pl.constexpr = 2,
 ):
     """Choose the Home-only or borrowed layout and encode source route destinations."""
     quota = pl.create_tensor([ranks, INDEX_WIDTH], dtype=pl.INT32)
@@ -128,28 +128,32 @@ def plan_routes(
                 quota_target = quota_target + pl.const(1, pl.INT32)
             pl.write(quota_loads, [0, quota_owner], pl.read(quota_loads, [0, quota_owner]) - quota_target)
         quota_quotas = pl.tile.full([ranks, INDEX_WIDTH], dtype=pl.INT32, value=0)
+        donor_used = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
         receiver_used = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
         quota_flags = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
         for quota_iteration in pl.range(ranks - 1):
             quota_donor = pl.const(0, pl.INDEX)
+            quota_surplus = pl.const(0, pl.INT32)
             quota_receiver = pl.const(0, pl.INDEX)
             quota_deficit = pl.const(0, pl.INT32)
             for quota_candidate in pl.range(ranks):
                 candidate_balance = pl.read(quota_loads, [0, quota_candidate])
-                if candidate_balance > pl.read(quota_loads, [0, quota_donor]):
+                if (pl.read(donor_used, [0, quota_candidate]) < max_donor_fanout
+                        and pl.read(quota_largest, [0, quota_candidate]) >= min_copy_rows
+                        and candidate_balance > quota_surplus):
+                    quota_surplus = candidate_balance
                     quota_donor = quota_candidate
                 if pl.read(receiver_used, [0, quota_candidate]) == 0 and candidate_balance < quota_deficit:
                     quota_deficit = candidate_balance
                     quota_receiver = quota_candidate
-            quota_surplus = pl.read(quota_loads, [0, quota_donor])
             quota_transfer = pl.min(quota_surplus, -quota_deficit)
             if quota_transfer > 0 and quota_transfer >= min_copy_rows:
                 pl.write(quota_quotas, [quota_donor, quota_receiver], quota_transfer)
                 pl.write(quota_loads, [0, quota_donor], quota_surplus - quota_transfer)
                 pl.write(quota_loads, [0, quota_receiver], quota_deficit + quota_transfer)
+                pl.write(donor_used, [0, quota_donor], pl.read(donor_used, [0, quota_donor]) + pl.const(1, pl.INT32))
                 pl.write(receiver_used, [0, quota_receiver], pl.const(1, pl.INT32))
-                if pl.read(quota_largest, [0, quota_donor]) >= min_copy_rows:
-                    pl.write(quota_flags, [0, 0], pl.const(1, pl.INT32))
+                pl.write(quota_flags, [0, 0], pl.const(1, pl.INT32))
         quota = pl.store(quota_quotas, [0, 0], quota)
         plan_flags = pl.store(quota_flags, [0, 0], plan_flags)
 
@@ -419,7 +423,7 @@ def _make_test(ranks, capacity, experts_per_rank, topk, slots, min_copy_rows):
         destinations, _layout, _located, _edges, _borrow = plan_routes(
             indices, active, hist, ordinals, prefix, allocation, bases, slot_experts, edge_rows, destinations,
             prefix_done, received, rank, ranks, capacity, experts_per_rank, topk, slots,
-            expert_width, owner_width, table_width, grouped_cap, min_copy_rows, home_groups, True,
+            expert_width, owner_width, table_width, grouped_cap, min_copy_rows, home_groups, True, 2,
         )
         return destinations
 
@@ -446,23 +450,32 @@ def _make_test(ranks, capacity, experts_per_rank, topk, slots, min_copy_rows):
     return l3_route_plan
 
 
-def _allocate(hist, experts_per_rank, slots, min_copy_rows):
+def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2):
     """Compute quotas and expert slices on CPU with lowest-index tie breaking."""
     import torch
 
     ranks = hist.shape[0]
     home = hist.sum(0).view(ranks, experts_per_rank)
+    largest = home.max(1).values.tolist()
     avg, extra = divmod(int(home.sum()), ranks)
     balance = (home.sum(1) - avg - (torch.arange(ranks) < extra).long()).tolist()
     quota = [[0] * ranks for _ in range(ranks)]
+    donor_used = [0] * ranks
     receivers = [rank for rank in range(ranks) if balance[rank] < 0]
-    while receivers and max(balance) > 0:
-        src = max(range(ranks), key=balance.__getitem__)
+    while receivers:
+        donors = [
+            rank for rank in range(ranks)
+            if balance[rank] > 0 and donor_used[rank] < max_donor_fanout and largest[rank] >= min_copy_rows
+        ]
+        if not donors:
+            break
+        src = max(donors, key=balance.__getitem__)
         dst = min(receivers, key=balance.__getitem__)
         moved = min(balance[src], -balance[dst])
         if moved < min_copy_rows:
             break
         quota[src][dst] = moved
+        donor_used[src] += 1
         receivers.remove(dst)
         balance[src] -= moved
         balance[dst] += moved
