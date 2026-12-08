@@ -9,8 +9,8 @@
 # ci: devices=2
 """Exchange one DSpark W8A8 expert per rank and measure MoonEP push or expert compute.
 
-The slot table holds one donor per destination and wave. Its first entry names
-that donor, and negative entries mark empty slots. Payload windows hold physical
+The planner assigns one donor per destination and weight wave. Transfer bits
+select the cold slots owned by that donor. Payload windows hold physical
 NZ bytes in 2D ND storage. Scales are ordinary FP32 rows.
 """
 
@@ -33,23 +33,6 @@ AUDIT_BYTES = 3 * WEIGHT_BYTES + 4 * (2 * INTER + D)
 
 
 @pl.jit.inline(auto_scope=False)
-def wait_slot_reuse(
-    slot_table: pl.Tensor, consumed: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INDEX], peer: pl.Scalar[pl.INDEX],
-    wave: pl.Scalar[pl.INDEX], ticket: pl.Scalar[pl.INT32], plan_ready: pl.Scalar[pl.TASK_ID],
-    experts_per_rank: pl.constexpr, slot_stride: pl.constexpr,
-):
-    """Wait for this destination to finish reading the preceding wave."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_wait_slots",
-               deps=[plan_ready], allow_early_resolve=False) as reuse_ready:
-        reuse_expert = pl.read(slot_table, [peer, wave * slot_stride])
-        if wave > 0 and reuse_expert >= 0 and reuse_expert // experts_per_rank == rank:
-            previous_ticket = ticket - pl.const(1, pl.INT32)
-            pld.system.defer_wait(consumed, [peer, 0], previous_ticket, cmp=pld.WaitCmp.Ge)
-    return reuse_ready
-
-
-@pl.jit.inline(auto_scope=False)
 def push_projection(
     payload: pl.Tensor, scale: pl.Tensor, slot_table: pl.Tensor,
     payload_slots: pld.DistributedTensor, scale_slots: pld.DistributedTensor,
@@ -57,7 +40,7 @@ def push_projection(
     reuse_ready: pl.Scalar[pl.TASK_ID],
     experts_per_rank: pl.constexpr, slots: pl.constexpr, slot_stride: pl.constexpr,
     payload_rows: pl.constexpr, payload_cols: pl.constexpr, scale_cols: pl.constexpr,
-    workers_per_slot: pl.constexpr = 4, chunk_rows: pl.constexpr = 64,
+    workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr, slot_transfer: pl.Tensor,
 ):
     """Send prepacked NZ bytes and their FP32 channel scales for each owned slot.
 
@@ -69,7 +52,7 @@ def push_projection(
     # Resolve the staging extent as a Python integer at the inline call boundary.
     copied = _push_stripes(payload, scale, slot_table, payload_slots, scale_slots, rank, peer, wave, reuse_ready,
                            experts_per_rank, slots, slot_stride, payload_rows, payload_cols, scale_cols,
-                           workers_per_slot, chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols)
+                           workers_per_slot, chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols, slot_transfer)
     return copied
 
 
@@ -81,7 +64,7 @@ def _push_stripes(
     reuse_ready: pl.Scalar[pl.TASK_ID],
     experts_per_rank: pl.constexpr, slots: pl.constexpr, slot_stride: pl.constexpr,
     payload_rows: pl.constexpr, payload_cols: pl.constexpr, scale_cols: pl.constexpr,
-    workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr,
+    workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr, slot_transfer: pl.Tensor,
 ):
     pl.static_assert(0 < workers_per_slot <= payload_rows)
     pl.static_assert(chunk_rows > 0)
@@ -92,8 +75,10 @@ def _push_stripes(
         worker = pl.tile.get_block_idx()
         slot = worker // workers_per_slot
         sub_id = worker % workers_per_slot
-        expert = pl.read(slot_table, [peer, wave * slot_stride + slot])
-        if expert >= 0 and expert // experts_per_rank == rank:
+        entry = wave * slot_stride + slot
+        expert = pl.read(slot_table, [peer, entry])
+        transfer = pl.read(slot_transfer, [peer, entry])
+        if transfer != 0 and expert >= 0 and expert // experts_per_rank == rank:
             local = pl.cast(expert % experts_per_rank, pl.INDEX)
             src_row = local * payload_rows + sub_id * stripe
             dst_row = slot * payload_rows + sub_id * stripe
@@ -111,15 +96,21 @@ def _push_stripes(
 
 @pl.jit.inline(auto_scope=False)
 def stage_slot_projection(
-    slot_src: pld.DistributedTensor, local_dst: pl.Tensor, slot_table: pl.Tensor,
+    slot_src: pld.DistributedTensor, local_dst: pl.Tensor, slot_table: pl.Tensor, slot_transfer: pl.Tensor,
     rank: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
     slots: pl.constexpr, slot_stride: pl.constexpr,
     payload_rows: pl.constexpr, payload_cols: pl.constexpr,
     workers_per_slot: pl.constexpr = 8, chunk_rows: pl.constexpr = 16,
 ) -> pl.Scalar[pl.TASK_ID]:
-    """Copy each occupied slot's physical NZ bytes into local storage."""
+    """Stage newly transferred slots into persistent per-layer local NZ storage.
+
+    The CHIP binds each communication buffer once. PyPTO disallows NZ distributed
+    views, and binding an overlapping local input alongside the put window fails
+    simpler's submit validation. Hoisting ``local_dst`` across same-layer waves
+    lets resident sticky hits skip both the HCCS push and this local HBM copy.
+    """
     staged = _stage_stripes(
-        slot_src, local_dst, slot_table, rank, wave, ready, slots, slot_stride, payload_rows, payload_cols,
+        slot_src, local_dst, slot_table, slot_transfer, rank, wave, ready, slots, slot_stride, payload_rows, payload_cols,
         workers_per_slot, chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols,
     )
     return staged
@@ -127,7 +118,7 @@ def stage_slot_projection(
 
 @pl.jit.inline(auto_scope=False)
 def _stage_stripes(
-    slot_src: pld.DistributedTensor, local_dst: pl.Tensor, slot_table: pl.Tensor,
+    slot_src: pld.DistributedTensor, local_dst: pl.Tensor, slot_table: pl.Tensor, slot_transfer: pl.Tensor,
     rank: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
     slots: pl.constexpr, slot_stride: pl.constexpr,
     payload_rows: pl.constexpr, payload_cols: pl.constexpr,
@@ -139,8 +130,10 @@ def _stage_stripes(
         worker = pl.tile.get_block_idx()
         slot = worker // workers_per_slot
         sub_id = worker % workers_per_slot
-        expert = pl.read(slot_table, [rank, wave * slot_stride + slot])
-        if expert >= 0:
+        entry = wave * slot_stride + slot
+        expert = pl.read(slot_table, [rank, entry])
+        transfer = pl.read(slot_transfer, [rank, entry])
+        if transfer != 0 and expert >= 0:
             src_base = slot * payload_rows + sub_id * stripe
             dst_base = sub_id * stripe
             for r0 in pl.pipeline(0, stripe, chunk_rows, stage=2):
@@ -152,59 +145,28 @@ def _stage_stripes(
 
 @pl.jit.inline(auto_scope=False)
 def publish_weight_wave(
-    slot_table: pl.Tensor, w13_signal: pld.DistributedTensor, w2_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INDEX], peer: pl.Scalar[pl.INDEX],
-    wave: pl.Scalar[pl.INDEX], ticket: pl.Scalar[pl.INT32],
+    w13_signal: pld.DistributedTensor, w2_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INDEX], peer: pl.Scalar[pl.INDEX], ticket: pl.Scalar[pl.INT32],
     w1_copied: pl.Scalar[pl.TASK_ID], w3_copied: pl.Scalar[pl.TASK_ID], w2_copied: pl.Scalar[pl.TASK_ID],
-    experts_per_rank: pl.constexpr, slot_stride: pl.constexpr,
 ):
-    """Publish W13 and W2 readiness independently after the corresponding puts finish."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_publish_w13",
-               deps=[w1_copied, w3_copied]) as published_w13:
-        publish_w13_expert = pl.read(slot_table, [peer, wave * slot_stride])
-        if publish_w13_expert >= 0 and publish_w13_expert // experts_per_rank == rank:
-            pld.system.notify(w13_signal, peer, [rank, 0], ticket, op=pld.NotifyOp.Set)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_publish_w2", deps=[w2_copied]) as published_w2:
-        publish_w2_expert = pl.read(slot_table, [peer, wave * slot_stride])
-        if publish_w2_expert >= 0 and publish_w2_expert // experts_per_rank == rank:
-            pld.system.notify(w2_signal, peer, [rank, 0], ticket, op=pld.NotifyOp.Set)
-    published = pl.system.task_dummy(deps=[published_w13, published_w2])
-    return published
+    """Publish the planned cold transfers after each projection's puts finish."""
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_publish_w13", deps=[w1_copied, w3_copied]) as w13:
+        pld.system.notify(w13_signal, peer, [rank, 0], ticket, op=pld.NotifyOp.Set)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_publish_w2", deps=[w2_copied]) as w2:
+        pld.system.notify(w2_signal, peer, [rank, 0], ticket, op=pld.NotifyOp.Set)
+    return pl.system.task_dummy(deps=[w13, w2])
 
 
 @pl.jit.inline(auto_scope=False)
 def wait_weight_wave(
-    slot_table: pl.Tensor, signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX], ticket: pl.Scalar[pl.INT32],
+    signal: pld.DistributedTensor, donor: pl.Scalar[pl.INDEX], ticket: pl.Scalar[pl.INT32],
     plan_ready: pl.Scalar[pl.TASK_ID],
-    experts_per_rank: pl.constexpr, slot_stride: pl.constexpr,
 ):
-    """Wait for the local wave from the destination's single donor."""
+    """Wait for the donor named by the cold-transfer schedule."""
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_wait_weights",
                deps=[plan_ready], allow_early_resolve=False) as weight_ready:
-        weight_expert = pl.read(slot_table, [rank, wave * slot_stride])
-        if weight_expert >= 0:
-            weight_donor = pl.cast(weight_expert // experts_per_rank, pl.INDEX)
-            pld.system.defer_wait(signal, [weight_donor, 0], ticket, cmp=pld.WaitCmp.Ge)
+        pld.system.defer_wait(signal, [donor, 0], ticket, cmp=pld.WaitCmp.Ge)
     return weight_ready
-
-
-@pl.jit.inline(auto_scope=False)
-def release_weight_wave(
-    slot_table: pl.Tensor, consumed: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX], ticket: pl.Scalar[pl.INT32],
-    w1_read: pl.Scalar[pl.TASK_ID], w3_read: pl.Scalar[pl.TASK_ID], w2_read: pl.Scalar[pl.TASK_ID],
-    experts_per_rank: pl.constexpr, slot_stride: pl.constexpr, wave_count: pl.constexpr,
-):
-    """Allow the donor to reuse this destination's slots."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_release_slots",
-               deps=[w1_read, w3_read, w2_read]) as released:
-        if wave + 1 < wave_count:
-            release_expert = pl.read(slot_table, [rank, (wave + 1) * slot_stride])
-            if release_expert >= 0:
-                release_donor = pl.cast(release_expert // experts_per_rank, pl.INDEX)
-                pld.system.notify(consumed, release_donor, [rank, 0], ticket, op=pld.NotifyOp.Set)
-    return released
 
 
 @pl.jit.inline(auto_scope=False)
@@ -291,20 +253,21 @@ def _make_probe(mode, rows, workers):
         slot2: pld.DistributedTensor[[D, INTER], pl.INT8], scale2: pld.DistributedTensor[[1, D], pl.FP32],
         signal13: pld.DistributedTensor[[RANKS, SIGNAL_WIDTH], pl.INT32],
         signal2: pld.DistributedTensor[[RANKS, SIGNAL_WIDTH], pl.INT32],
-        consumed: pld.DistributedTensor[[RANKS, SIGNAL_WIDTH], pl.INT32],
         rank: pl.Scalar[pl.INDEX], ticket: pl.Scalar[pl.INT32],
     ):
         table = pl.create_tensor([RANKS, 1], dtype=pl.INT32)
+        transfers = pl.create_tensor([RANKS, 1], dtype=pl.INT32)
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_peer_plan") as plan:
             pl.write(table, [0, 0], pl.const(1, pl.INT32))
             pl.write(table, [1, 0], pl.const(0, pl.INT32))
+            pl.write(transfers, [0, 0], pl.const(1, pl.INT32))
+            pl.write(transfers, [1, 0], pl.const(1, pl.INT32))
         peer = 1 - rank
         wave = pl.const(0, pl.INDEX)
-        reuse = wait_slot_reuse(table, consumed, rank, peer, wave, ticket, plan, 1, 1)
-        c1 = push_projection(w1, s1, table, slot1, scale1, rank, peer, wave, reuse, 1, 1, 1, INTER, D, INTER, workers, 64)
-        c3 = push_projection(w3, s3, table, slot3, scale3, rank, peer, wave, reuse, 1, 1, 1, INTER, D, INTER, workers, 64)
-        c2 = push_projection(w2, s2, table, slot2, scale2, rank, peer, wave, reuse, 1, 1, 1, D, INTER, D, workers, 64)
-        _published = publish_weight_wave(table, signal13, signal2, rank, peer, wave, ticket, c1, c3, c2, 1, 1)
+        c1 = push_projection(w1, s1, table, slot1, scale1, rank, peer, wave, plan, 1, 1, 1, INTER, D, INTER, workers, 64, transfers)
+        c3 = push_projection(w3, s3, table, slot3, scale3, rank, peer, wave, plan, 1, 1, 1, INTER, D, INTER, workers, 64, transfers)
+        c2 = push_projection(w2, s2, table, slot2, scale2, rank, peer, wave, plan, 1, 1, 1, D, INTER, D, workers, 64, transfers)
+        _published = publish_weight_wave(signal13, signal2, rank, peer, ticket, c1, c3, c2)
 
     if full:
 
@@ -338,13 +301,10 @@ def _make_probe(mode, rows, workers):
         signal2: pld.DistributedTensor[[RANKS, SIGNAL_WIDTH], pl.INT32],
         out: pl.Out[pl.Tensor[[*out_shape], out_dtype]], rank: pl.Scalar[pl.INDEX], ticket: pl.Scalar[pl.INT32],
     ):
-        table = pl.create_tensor([RANKS, 1], dtype=pl.INT32)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_peer_plan") as plan:
-            pl.write(table, [0, 0], pl.const(1, pl.INT32))
-            pl.write(table, [1, 0], pl.const(0, pl.INT32))
-        wave = pl.const(0, pl.INDEX)
-        ready13 = wait_weight_wave(table, signal13, rank, wave, ticket, plan, 1, 1)
-        ready2 = wait_weight_wave(table, signal2, rank, wave, ticket, plan, 1, 1)
+        plan = pl.system.task_dummy(deps=[])
+        donor = 1 - rank
+        ready13 = wait_weight_wave(signal13, donor, ticket, plan)
+        ready2 = wait_weight_wave(signal2, donor, ticket, plan)
         ready = pl.system.task_dummy(deps=[ready13, ready2])
         consume(x, aux, local1, scale1, local3, scale3, local2, scale2, out, ready, ticket)
         return out
@@ -365,7 +325,6 @@ def _make_probe(mode, rows, workers):
         bs2 = pld.alloc_window_buffer([1, D], dtype=pl.FP32)
         f13 = pld.alloc_window_buffer([RANKS, SIGNAL_WIDTH], dtype=pl.INT32)
         f2 = pld.alloc_window_buffer([RANKS, SIGNAL_WIDTH], dtype=pl.INT32)
-        fc = pld.alloc_window_buffer([RANKS, SIGNAL_WIDTH], dtype=pl.INT32)
         for rank in pl.range(pld.world_size()):
             slot1 = pld.window(b1, [INTER, D], dtype=pl.INT8)
             slot3 = pld.window(b3, [INTER, D], dtype=pl.INT8)
@@ -375,9 +334,8 @@ def _make_probe(mode, rows, workers):
             scale2 = pld.window(bs2, [1, D], dtype=pl.FP32)
             signal13 = pld.window(f13, [RANKS, SIGNAL_WIDTH], dtype=pl.INT32)
             signal2 = pld.window(f2, [RANKS, SIGNAL_WIDTH], dtype=pl.INT32)
-            consumed = pld.window(fc, [RANKS, SIGNAL_WIDTH], dtype=pl.INT32)
             send_weights(w1[rank], s1[rank], w3[rank], s3[rank], w2[rank], s2[rank],
-                         slot1, scale1, slot3, scale3, slot2, scale2, signal13, signal2, consumed,
+                         slot1, scale1, slot3, scale3, slot2, scale2, signal13, signal2,
                          rank, ticket, device=rank)
             # The next CHIP dispatch binds the same buffers once as local inputs.
             # A full-range NZ slice then gives the Cube kernels their blocked layout.

@@ -135,6 +135,8 @@ def _add_prefill_ep_options(parser):
     parser.add_argument("--moonep-min-copy-rows", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_MIN_COPY_ROWS", "384"))
     parser.add_argument("--moonep-slots", type=int, default=env.get("PYPTO_DSPARK_MOONEP_SLOTS", "2"))
+    parser.add_argument("--moonep-weight-waves", type=int, default=env.get("PYPTO_DSPARK_MOONEP_WEIGHT_WAVES", "1"),
+                        help="maximum sequential weight loads per physical slot within a token wave")
     parser.add_argument("--moonep-workers-per-slot", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_WORKERS_PER_SLOT", "2"))
     parser.add_argument("--moonep-max-donor-fanout", type=int,
@@ -156,7 +158,7 @@ if PREFILL_EP_BACKEND == "moonep":
     prefill_moonep_local = make_prefill_moonep_local(
         PREFILL_MOE_T_TILE, N_RANKS, N_LOCAL, _ep_options.moonep_slots,
         _ep_options.moonep_workers_per_slot, _ep_options.moonep_min_copy_rows,
-        _ep_options.moonep_max_donor_fanout,
+        _ep_options.moonep_max_donor_fanout, _ep_options.moonep_weight_waves,
     )
 
 
@@ -177,7 +179,7 @@ def _with_prefill_ep_windows(function):
     slots = _ep_options.moonep_slots
     rows = grouped_capacity(N_RANKS, PREFILL_MOE_T_TILE, N_LOCAL, TOPK, _ep_options.moonep_min_copy_rows)
     expert_width = (N_EXPERTS_GLOBAL + 15) // 16 * 16
-    signals = ("hist_signal", "x_signal", "y_signal", "retired_signal", "w13_signal", "w2_signal", "consumed")
+    signals = ("hist_signal", "x_signal", "y_signal", "retired_signal", "w13_signal", "w2_signal")
     # Each CHIP window parameter has its own buffer and distributed view.
     windows = [
         ("hist", [N_RANKS, expert_width], "INT32"),
