@@ -137,8 +137,8 @@ def _add_prefill_ep_options(parser):
     parser.add_argument("--moonep-min-copy-rows", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_MIN_COPY_ROWS", "512"))
     parser.add_argument("--moonep-arrival-rows", type=int, default=env.get("PYPTO_DSPARK_MOONEP_ARRIVAL_ROWS", "0"),
-                        help="cold W13 arrival in rows (0 uses min(640, 2 * min_copy_rows))")
-    parser.add_argument("--moonep-slots", type=int, default=env.get("PYPTO_DSPARK_MOONEP_SLOTS", "2"))
+                        help="cold W13 arrival in rows (0 uses min(1024, 2 * min_copy_rows))")
+    parser.add_argument("--moonep-slots", type=int, default=env.get("PYPTO_DSPARK_MOONEP_SLOTS", "1"))
     parser.add_argument("--moonep-weight-waves", type=int, default=env.get("PYPTO_DSPARK_MOONEP_WEIGHT_WAVES", "1"),
                         help="maximum sequential weight loads per physical slot within a token wave")
     parser.add_argument("--moonep-workers-per-slot", type=int,
@@ -241,6 +241,7 @@ def _with_prefill_ep_windows(function):
         elif call.func.id == "clear_prefill_moe_signals":
             call.func.id = clear_moonep_signals.__name__
             call.args = [ast.Name(id=name, ctx=ast.Load()) for name in ("stage_token", *signals, "N_RANKS")]
+            call.args.append(ast.parse("local_tokens > MOONEP_WAVE_CAPACITY", mode="eval").body)
 
     # PyPTO inspects the specialized Python source during deferred JIT compilation.
     source = ast.unparse(ast.fix_missing_locations(definition)) + "\n"

@@ -132,7 +132,7 @@ def moonep_plan_borrow(
         if arrival_rows > 0:
             arrival = pl.const(arrival_rows, pl.INT32)
         else:
-            arrival = pl.min(pl.const(640, pl.INT32), pl.cast(min_copy_rows * 2, pl.INT32))
+            arrival = pl.min(pl.const(1024, pl.INT32), pl.cast(min_copy_rows * 2, pl.INT32))
         if min_copy_rows > 0:
             margin = pl.max(pl.const(256, pl.INT32), pl.cast(min_copy_rows // 2, pl.INT32))
         else:
@@ -895,7 +895,7 @@ def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2, 
     loads = list(map(sum, owned))
     peak = max(loads)
     margin = max(256, min_copy_rows // 2) if min_copy_rows else 0
-    arrival = arrival_rows or min(2 * min_copy_rows, 640)
+    arrival = arrival_rows or min(1024, 2 * min_copy_rows)
     threshold = max(1, min_copy_rows)
     alignment = PREFILL_RECV_TILE
 
@@ -1253,7 +1253,8 @@ if __name__ == "__main__":
     parser.add_argument("--min-copy-rows", type=int)
     parser.add_argument(
         "--moonep-arrival-rows", "--arrival-rows", dest="arrival_rows", type=int,
-        default=os.environ.get("PYPTO_DSPARK_MOONEP_ARRIVAL_ROWS", "0"), help="cold arrival in equivalent rows (0 = auto)",
+        default=os.environ.get("PYPTO_DSPARK_MOONEP_ARRIVAL_ROWS", "0"),
+        help="cold W13 arrival in rows (0 uses min(1024, 2 * min_copy_rows))",
     )
     parser.add_argument("--sim", action="store_true")
     parser.add_argument("--compile-only", action="store_true")
