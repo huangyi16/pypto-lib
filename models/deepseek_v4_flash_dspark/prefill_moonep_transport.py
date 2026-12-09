@@ -59,8 +59,9 @@ def dispatch_token_rows(
     rank: pl.Scalar[pl.INDEX], epoch: pl.Scalar[pl.INT32],
     locations_done: pl.Scalar[pl.TASK_ID], edges_done: pl.Scalar[pl.TASK_ID],
     ranks: pl.constexpr, grouped_cap: pl.constexpr, topk: pl.constexpr, hidden: pl.constexpr, scale_pad: pl.constexpr,
+    prev_x_retired: pl.Scalar[pl.TASK_ID],
 ):
-    with pl.spmd(ROW_WORKERS, name_hint="moonep_dispatch_tokens", deps=[locations_done]) as sent:
+    with pl.spmd(ROW_WORKERS, name_hint="moonep_dispatch_tokens", deps=[locations_done, prev_x_retired]) as sent:
         worker = pl.tile.get_block_idx()
         for token in pl.range(worker, pl.cast(active_tokens, pl.INDEX), ROW_WORKERS):
             x = pl.load(x_norm_i8, [token, 0], [1, hidden])
@@ -143,12 +144,13 @@ def combine_routed_rows(
 def retire_transport(
     signal: pld.DistributedTensor, rank: pl.Scalar[pl.INDEX], epoch: pl.Scalar[pl.INT32],
     read_done: pl.Scalar[pl.TASK_ID], ranks: pl.constexpr,
+    notify_name: pl.constexpr, wait_name: pl.constexpr,
 ):
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_retire_rows", deps=[read_done]) as published:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint=notify_name, deps=[read_done]) as published:
         for peer in pl.range(ranks):
             if peer != rank:
                 pld.system.notify(signal, peer, [rank, 0], epoch, op=pld.NotifyOp.Set)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_retire_wait", deps=[published],
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint=wait_name, deps=[published],
                allow_early_resolve=False) as retired:
         for source in pl.range(ranks):
             if source != rank:
@@ -194,6 +196,7 @@ def _transport_chip(
     dispatched = dispatch_token_rows(
         x, scales, weights, locations, active, edges, x_window, x_signal, rank, epoch, start, start,
         ranks=TEST_RANKS, grouped_cap=TEST_GROUPED_CAP, topk=TEST_TOPK, hidden=TEST_HIDDEN, scale_pad=TEST_SCALE_PAD,
+        prev_x_retired=start,
     )
     # Poison just the padding, then check every store of the production tail kernel.
     with pl.spmd(TEST_GROUPS, name_hint="test_poison_tail", deps=[dispatched]) as poisoned:
@@ -236,7 +239,7 @@ def _transport_chip(
         locations, active, shared, combined, y_window, rank, ready, start, start,
         capacity=TEST_CAPACITY, grouped_cap=TEST_GROUPED_CAP, topk=TEST_TOPK, hidden=TEST_HIDDEN, column_tile=4096,
     )
-    retire_transport(retired_signal, rank, epoch, done, ranks=TEST_RANKS)
+    retire_transport(retired_signal, rank, epoch, done, TEST_RANKS, "moonep_retire_rows", "moonep_retire_wait")
     return combined
 
 

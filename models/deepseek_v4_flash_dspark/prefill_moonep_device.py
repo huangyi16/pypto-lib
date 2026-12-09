@@ -203,14 +203,15 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
         w1: pl.Tensor[[width, MOE_INTER, D], pl.INT8, W_LAYOUT], s1: pl.Tensor,
         w3: pl.Tensor[[width, MOE_INTER, D], pl.INT8, W_LAYOUT], s3: pl.Tensor,
         w2: pl.Tensor[[width, D, MOE_INTER], pl.INT8, W_LAYOUT], s2: pl.Tensor,
-        groups_ready: pl.Scalar[pl.TASK_ID], dispatched: pl.Scalar[pl.TASK_ID], previous: pl.Scalar[pl.TASK_ID],
+        groups_ready: pl.Scalar[pl.TASK_ID], dispatched: pl.Scalar[pl.TASK_ID],
+        x_free: pl.Scalar[pl.TASK_ID], bank_free: pl.Scalar[pl.TASK_ID],
         cold_slot: pl.Scalar[pl.INDEX],
         w13_available: pl.Scalar[pl.TASK_ID], w2_available: pl.Scalar[pl.TASK_ID],
     ) -> pl.Scalar[pl.TASK_ID]:
         # Clear padding while dispatch fills live rows of the same groups.
-        tail_start = pl.system.task_dummy(deps=[groups_ready, previous])
+        tail_start = pl.system.task_dummy(deps=[groups_ready, x_free])
         tails_ready = zero_tail_scales(groups, x_window, tail_start, width, D, PACKED_AUX_BYTES)
-        rows_ready = pl.system.task_dummy(deps=[tails_ready, dispatched])
+        rows_ready = pl.system.task_dummy(deps=[tails_ready, dispatched, bank_free])
         expert_done = pl.array.create(width, pl.TASK_ID)
         for expert in pl.parallel(width):
             # A resident slot has no projection producer in this wave.
@@ -218,7 +219,7 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
             w2_dep = None
             if weight_from_nd:
                 if expert == cold_slot:
-                    input_ready = pl.system.task_dummy(deps=[tails_ready, dispatched, w13_available])
+                    input_ready = pl.system.task_dummy(deps=[rows_ready, w13_available])
                     w2_dep = w2_available
             flat_base = pl.cast(pl.read(groups, [expert, 0]), pl.INDEX)
             n_rows = pl.cast(pl.read(groups, [expert, 1]), pl.INDEX)
@@ -367,6 +368,7 @@ def make_moonep_prefill_tile(
             wave: pl.Scalar[pl.INDEX],
             layout_done: pl.Scalar[pl.TASK_ID],
             dispatched: pl.Scalar[pl.TASK_ID],
+            x_free: pl.Scalar[pl.TASK_ID],
             prev_slot: pl.Scalar[pl.TASK_ID],
             w13_ready: pl.Scalar[pl.TASK_ID],
             w2_ready: pl.Scalar[pl.TASK_ID],
@@ -394,7 +396,7 @@ def make_moonep_prefill_tile(
             w2_staged = stage_tids[1]
             return slot_bank(
                 x_window, groups, y_window, local_w1, slot_s1, local_w3, slot_s3, local_w2, slot_s2,
-                groups_ready, dispatched, prev_slot, cold_slot, w13_staged, w2_staged,
+                groups_ready, dispatched, x_free, prev_slot, cold_slot, w13_staged, w2_staged,
             )
     else:
         @pl.jit.inline(auto_scope=False)
@@ -418,6 +420,7 @@ def make_moonep_prefill_tile(
             wave: pl.Scalar[pl.INDEX],
             layout_done: pl.Scalar[pl.TASK_ID],
             dispatched: pl.Scalar[pl.TASK_ID],
+            x_free: pl.Scalar[pl.TASK_ID],
             prev_slot: pl.Scalar[pl.TASK_ID],
             w13_ready: pl.Scalar[pl.TASK_ID],
             w2_ready: pl.Scalar[pl.TASK_ID],
@@ -451,6 +454,7 @@ def make_moonep_prefill_tile(
         hist_signal: pld.DistributedTensor,
         x_signal: pld.DistributedTensor,
         y_signal: pld.DistributedTensor,
+        x_retired_signal: pld.DistributedTensor,
         retired_signal: pld.DistributedTensor,
         w13_signal: pld.DistributedTensor,
         w2_signal: pld.DistributedTensor,
@@ -464,7 +468,8 @@ def make_moonep_prefill_tile(
         local_w3: pl.Tensor[[local_slots, local_inter, local_dim], pl.INT8],
         local_w2: pl.Tensor[[local_slots, local_dim, local_inter], pl.INT8],
         resident_slot: pl.Tensor, layer_id: pl.Scalar[pl.INT32], active_tokens: pl.Scalar[pl.INT32], rank: pl.Scalar[pl.INDEX],
-        epoch: pl.Scalar[pl.INT32], reuse_ready: pl.Scalar[pl.TASK_ID],
+        epoch: pl.Scalar[pl.INT32], hist_free: pl.Scalar[pl.TASK_ID], prev_plan: pl.Scalar[pl.TASK_ID],
+        prev_x_retired: pl.Scalar[pl.TASK_ID], prev_y_retired: pl.Scalar[pl.TASK_ID],
     ):
         x_norm_i8 = pl.create_tensor([capacity, D], dtype=pl.INT8)
         x_norm_scale = pl.create_tensor([capacity, 1], dtype=pl.FP32)
@@ -477,8 +482,10 @@ def make_moonep_prefill_tile(
                  tid2eid, input_ids[start:start + T], x_norm_i8[start:start + T], x_norm_scale[start:start + T],
                  indices[start:start + T], route_weights[start:start + T])
 
+        hist_base = pl.cast(epoch % 2, pl.INDEX) * ranks
         ordinals, prefix, prefix_done, hist_done = exchange_route_histogram(
-            indices, active_tokens, hist, hist_signal, rank, epoch, reuse_ready, ranks, capacity, expert_width, TOPK,
+            indices, active_tokens, hist, hist_signal, rank, epoch, ranks, capacity, expert_width, TOPK,
+            hist_base, hist_free,
         )
 
         shared_out = pl.create_tensor([capacity, D], dtype=pl.BF16)
@@ -504,11 +511,11 @@ def make_moonep_prefill_tile(
             indices, active_tokens, hist, ordinals, prefix, allocation, bases, slot_table, edges, locations,
             prefix_done, hist_done, rank, ranks, capacity, experts_per_rank, TOPK, slots, expert_width,
             owner_width, weight_waves * slot_width, grouped_cap, min_copy_rows, home_groups, False, max_donor_fanout,
-            resident_slot, slot_transfer, weight_waves, slot_schedule, arrival_rows,
+            resident_slot, slot_transfer, weight_waves, slot_schedule, arrival_rows, hist_base, prev_plan,
         )
         dispatched = dispatch_token_rows(
             x_norm_i8, x_norm_scale, route_weights, locations, active_tokens, edges, x_window,
-            x_signal, rank, epoch, locations_ready, edges_ready, ranks, grouped_cap, TOPK, D, SCALE_PAD,
+            x_signal, rank, epoch, locations_ready, edges_ready, ranks, grouped_cap, TOPK, D, SCALE_PAD, prev_x_retired,
         )
 
         home_tids = pl.array.create(1, pl.TASK_ID)
@@ -525,9 +532,9 @@ def make_moonep_prefill_tile(
         home_done = pl.array.create(1, pl.TASK_ID)
         home_done[0] = home_ready
         slot_done = pl.array.create(1, pl.TASK_ID)
-        slot_done[0] = reuse_ready
+        slot_done[0] = prev_y_retired
         reuse = pl.array.create(1, pl.TASK_ID)
-        reuse[0] = slot_ready
+        reuse[0] = pl.system.task_dummy(deps=[slot_ready, prev_y_retired])
         # The first iteration also runs Home when there are no Slot waves.
         for wave in pl.range(pl.max(1, wave_limit)):
             with pl.scope():
@@ -571,7 +578,7 @@ def make_moonep_prefill_tile(
                     home_written = home_bank(
                         x_window, home_groups, y_window, routed_w1, routed_w1_scale,
                         routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-                        home_ready, dispatched, reuse_ready, -1, home_ready, home_ready,
+                        home_ready, dispatched, prev_x_retired, prev_y_retired, -1, home_ready, home_ready,
                     )
                     home_done[0] = home_written
 
@@ -584,7 +591,7 @@ def make_moonep_prefill_tile(
                         wave_written = run_slot_wave(
                             x_window, y_window, allocation, bases, slot_table, my_cold_slot,
                             slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
-                            local_w1, local_w3, local_w2, rank, wave, layout_done, dispatched, prev_slot,
+                            local_w1, local_w3, local_w2, rank, wave, layout_done, dispatched, prev_x_retired, prev_slot,
                             w13_ready, w2_ready,
                         )
                         slot_done[0] = wave_written
@@ -595,12 +602,17 @@ def make_moonep_prefill_tile(
                         local_read = slot_done[0]
                         local_sent = push_done[0]
                         local_done = pl.system.task_dummy(deps=[local_read, local_sent, wave_reuse])
-                        reusable = retire_transport(retired_signal, rank, ticket, local_done, ranks)
+                        reusable = retire_transport(
+                            retired_signal, rank, ticket, local_done, ranks, "moonep_weight_retire_rows", "moonep_weight_retire_wait",
+                        )
                         reuse[0] = reusable
 
         final_home = home_done[0]
         final_slot = slot_done[0]
         all_y_written = pl.system.task_dummy(deps=[final_home, final_slot])
+        x_retired = retire_transport(
+            x_retired_signal, rank, epoch, all_y_written, ranks, "moonep_x_retire_rows", "moonep_x_retire_wait",
+        )
         y_ready = exchange_ready(edges, y_signal, rank, epoch, edges_ready, all_y_written, ranks, True)
         ffn_out, combined_done = combine_routed_rows(
             locations, active_tokens, shared_out, ffn_out, y_window, rank, y_ready, locations_ready, shared_ready,
@@ -609,8 +621,10 @@ def make_moonep_prefill_tile(
         all_published = push_done[0]
         last_reuse = reuse[0]
         reads_and_puts_done = pl.system.task_dummy(deps=[combined_done, all_published, last_reuse])
-        retired = retire_transport(retired_signal, rank, epoch * weight_waves, reads_and_puts_done, ranks)
-        return combined_done, retired
+        retired = retire_transport(
+            retired_signal, rank, epoch * weight_waves, reads_and_puts_done, ranks, "moonep_retire_rows", "moonep_retire_wait",
+        )
+        return combined_done, x_retired, retired, slot_ready
 
     return prefill_moonep_tile
 
@@ -665,6 +679,7 @@ def make_prefill_moonep_local(
         hist_signal: pld.DistributedTensor,
         x_signal: pld.DistributedTensor,
         y_signal: pld.DistributedTensor,
+        x_retired_signal: pld.DistributedTensor,
         retired_signal: pld.DistributedTensor,
         w13_signal: pld.DistributedTensor,
         w2_signal: pld.DistributedTensor,
@@ -696,14 +711,31 @@ def make_prefill_moonep_local(
         num_waves = (local_rows + capacity - 1) // capacity
         num_waves_i32 = pl.cast(num_waves, pl.INT32)
         rank = pl.cast(my_rank, pl.INDEX)
+        layer_epoch = pl.create_tensor([1], dtype=pl.INT32)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_wave_fence") as layer_start:
+            previous_epoch = pl.read(stage_token, [0])
+            pl.write(layer_epoch, [0], pl.max(previous_epoch, layer_id * num_waves_i32))
+        epoch_base = pl.read(layer_epoch, [0])
+
+        hist_page_free = pl.array.create(2, pl.TASK_ID)
+        hist_page_free[0] = layer_start
+        hist_page_free[1] = layer_start
+        plan_done = pl.array.create(1, pl.TASK_ID)
+        plan_done[0] = layer_start
+        x_free = pl.array.create(1, pl.TASK_ID)
+        x_free[0] = layer_start
+        y_free = pl.array.create(1, pl.TASK_ID)
+        y_free[0] = layer_start
+        output_done = pl.array.create(1, pl.TASK_ID)
+        output_done[0] = layer_start
         resident_slot = create_resident_slots(ranks, slots)
-        # Stage and retirement tickets order each physical slot across waves.
         local_w1 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8, manual_dep=True)
         local_w3 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8, manual_dep=True)
         local_w2 = pl.create_tensor([local_slots, local_dim, local_inter], dtype=pl.INT8, manual_dep=True)
         for wave in pl.range(num_waves):
             wave_i32 = pl.cast(wave, pl.INT32)
-            moe_epoch = layer_id * num_waves_i32 + wave_i32 + pl.const(1, pl.INT32)
+            moe_epoch = epoch_base + wave_i32 + pl.const(1, pl.INT32)
+            page = pl.cast(moe_epoch % 2, pl.INDEX)
             with pl.scope():
                 ffn_out_step = ffn_out_local
                 local_wave_base = wave * capacity
@@ -712,30 +744,19 @@ def make_prefill_moonep_local(
                     wave_rows = pl.cast(0, pl.INDEX)
                 wave_rows_i32 = pl.cast(wave_rows, pl.INT32)
 
-                wave_tids = pl.array.create(1, pl.TASK_ID)
                 x_mixed_pad = pl.create_tensor([capacity, D], dtype=pl.BF16)
                 if wave_rows == capacity:
                     x_mixed_wave = pl.slice(x_mixed_local, [capacity, D], [local_wave_base, 0])
-                    # The in/out token carries the preceding publish into this wave's histogram.
-                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_wave_fence") as full_ready:
-                        previous_epoch = pl.read(stage_token, [0])
-                        pl.write(stage_token, [0], previous_epoch)
-                    wave_tids[0] = full_ready
                 else:
                     x_mixed_wave = x_mixed_pad
-                    with pl.spmd(capacity, name_hint="moonep_hidden_stage") as padded_ready:
-                        hidden_row = pl.tile.get_block_idx()
-                        stage_epoch = pl.read(stage_token, [0])
-                        if stage_epoch >= 0:
-                            if hidden_row < wave_rows:
-                                hidden_token = local_wave_base + hidden_row
-                                x_mixed_row = x_mixed_local[hidden_token : hidden_token + 1, :]
-                                x_mixed_pad[hidden_row : hidden_row + 1, :] = x_mixed_row
-                            else:
-                                x_mixed_zero = pl.full([1, D], dtype=pl.BF16, value=0.0)
-                                x_mixed_pad[hidden_row : hidden_row + 1, :] = x_mixed_zero
-                    wave_tids[0] = padded_ready
-                wave_ready_tid = wave_tids[0]
+                    for hidden_row in pl.spmd(capacity, name_hint="moonep_hidden_stage"):
+                        if hidden_row < wave_rows:
+                            hidden_token = local_wave_base + hidden_row
+                            x_mixed_row = x_mixed_local[hidden_token : hidden_token + 1, :]
+                            x_mixed_pad[hidden_row : hidden_row + 1, :] = x_mixed_row
+                        else:
+                            x_mixed_zero = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                            x_mixed_pad[hidden_row : hidden_row + 1, :] = x_mixed_zero
 
                 input_id_count = pl.tensor.dim(input_ids_local, 0)
                 input_ids_rows = pl.reshape(input_ids_local, [input_id_count, 1])
@@ -763,33 +784,42 @@ def make_prefill_moonep_local(
                     ffn_wave = pl.slice(ffn_out_step, [capacity, D], [local_wave_base, 0])
                 else:
                     ffn_wave = ffn_pad
-                combined_done, retired = prefill_moonep_tile(
+                prev_plan = plan_done[0]
+                prev_x_retired = x_free[0]
+                prev_y_retired = y_free[0]
+                hist_free = hist_page_free[page]
+                combined_done, x_retired, y_retired, planned = prefill_moonep_tile(
                     x_mixed_wave, norm_w, gate_w, gate_bias, tid2eid, input_ids_wave,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
                     ffn_wave, hist, x_window, y_window,
-                    hist_signal, x_signal, y_signal, retired_signal, w13_signal, w2_signal,
+                    hist_signal, x_signal, y_signal, x_retired_signal, retired_signal, w13_signal, w2_signal,
                     slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
                     local_w1, local_w3, local_w2,
-                    resident_slot, layer_id, wave_rows_i32, rank, moe_epoch, wave_ready_tid,
+                    resident_slot, layer_id, wave_rows_i32, rank, moe_epoch,
+                    hist_free, prev_plan, prev_x_retired, prev_y_retired,
                 )
-                output_tids = pl.array.create(1, pl.TASK_ID)
-                output_tids[0] = combined_done
+                plan_done[0] = planned
+                x_free[0] = x_retired
+                y_free[0] = y_retired
+                # All peers have finished reading this histogram page at Y retirement.
+                hist_page_free[page] = y_retired
+                previous_output = output_done[0]
+                output_done[0] = combined_done
                 if wave_rows < capacity:
-                    with pl.spmd(capacity, name_hint="moonep_output_store_tail", deps=[combined_done]) as output_store_tail_tid:
+                    with pl.spmd(capacity, name_hint="moonep_output_store_tail", deps=[combined_done, previous_output]) as stored:
                         token = pl.tile.get_block_idx()
                         if token < wave_rows:
                             local_token = local_wave_base + token
                             ffn_out_step[local_token : local_token + 1, :] = ffn_wave[token : token + 1, :]
-                    output_tids[0] = output_store_tail_tid
-                output_store_tid = pl.system.task_dummy(deps=[output_tids])
-                with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_wave_publish", deps=[output_store_tid, retired]):
-                    pl.write(stage_token, [0], moe_epoch)
+                    output_done[0] = stored
 
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_layer_complete"):
-            completed_epoch = pl.read(stage_token, [0])
-            if completed_epoch >= 0:
-                pl.write(layer_completion, [0], layer_id + pl.const(1, pl.INT32))
+        last_output = output_done[0]
+        last_x_retired = x_free[0]
+        last_y_retired = y_free[0]
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_layer_publish", deps=[last_output, last_x_retired, last_y_retired]):
+            pl.write(stage_token, [0], epoch_base + num_waves_i32)
+            pl.write(layer_completion, [0], layer_id + pl.const(1, pl.INT32))
 
         with pl.scope():
             if group_tokens > 0:
@@ -808,6 +838,7 @@ def clear_moonep_signals(
     hist_signal: pld.DistributedTensor,
     x_signal: pld.DistributedTensor,
     y_signal: pld.DistributedTensor,
+    x_retired_signal: pld.DistributedTensor,
     retired_signal: pld.DistributedTensor,
     w13_signal: pld.DistributedTensor,
     w2_signal: pld.DistributedTensor,
@@ -820,8 +851,10 @@ def clear_moonep_signals(
             zero = pl.cast(0, pl.INT32)
             for src in pl.range(ranks):
                 pl.write(hist_signal, [src, 0], zero)
+                pl.write(hist_signal, [ranks + src, 0], zero)
                 pl.write(x_signal, [src, 0], zero)
                 pl.write(y_signal, [src, 0], zero)
+                pl.write(x_retired_signal, [src, 0], zero)
                 pl.write(retired_signal, [src, 0], zero)
                 pl.write(w13_signal, [src, 0], zero)
                 pl.write(w2_signal, [src, 0], zero)
@@ -866,12 +899,13 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
         shared_w2_scale: pl.Tensor[[D], pl.FP32],
         # final output
         x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
-        hist: pld.DistributedTensor[[ranks, expert_width], pl.INT32],
+        hist: pld.DistributedTensor[[2 * ranks, expert_width], pl.INT32],
         x_window: pld.DistributedTensor[[grouped_cap, PACKED_WIDTH], pl.INT8],
         y_window: pld.DistributedTensor[[grouped_cap, D], pl.BF16],
-        hist_signal: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
+        hist_signal: pld.DistributedTensor[[2 * ranks, SIGNAL_WIDTH], pl.INT32],
         x_signal: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
         y_signal: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
+        x_retired_signal: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
         retired_signal: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
         w13_signal: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
         w2_signal: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
@@ -898,9 +932,10 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
             x_mixed, norm_w, gate_w, gate_bias, tid2eid, input_ids,
             routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
             shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-            ffn_out, hist, x_window, y_window, hist_signal, x_signal, y_signal,
+            ffn_out, hist, x_window, y_window, hist_signal, x_signal, y_signal, x_retired_signal,
             retired_signal, w13_signal, w2_signal, slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
-            local_w1, local_w3, local_w2, resident_slot, layer_id, num_tokens, rank, epoch, inputs_ready,
+            local_w1, local_w3, local_w2, resident_slot, layer_id, num_tokens, rank, epoch,
+            inputs_ready, inputs_ready, inputs_ready, inputs_ready,
         )
         hc_post(ffn_out, x_hc, post, comb, x_next, pl.const(-1, pl.INT32), T_TILE=8)
         return x_next
@@ -933,12 +968,13 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
         num_tokens: pl.Scalar[pl.INT32],
         epoch_base: pl.Scalar[pl.INT32],
     ):
-        hist_buf = pld.alloc_window_buffer([ranks, expert_width], dtype=pl.INT32)
+        hist_buf = pld.alloc_window_buffer([2 * ranks, expert_width], dtype=pl.INT32)
         x_window_buf = pld.alloc_window_buffer([grouped_cap, PACKED_WIDTH], dtype=pl.INT8)
         y_window_buf = pld.alloc_window_buffer([grouped_cap, D], dtype=pl.BF16)
-        hist_signal_buf = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
+        hist_signal_buf = pld.alloc_window_buffer([2 * ranks, SIGNAL_WIDTH], dtype=pl.INT32)
         x_signal_buf = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
         y_signal_buf = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
+        x_retired_signal_buf = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
         retired_signal_buf = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
         w13_signal_buf = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
         w2_signal_buf = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
@@ -951,12 +987,13 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
         for round_id in pl.range(MOE_ROUNDS):
             epoch = pl.cast(epoch_base + round_id, pl.INT32)
             for r in pl.range(pld.world_size()):
-                hist = pld.window(hist_buf, [ranks, expert_width], dtype=pl.INT32)
+                hist = pld.window(hist_buf, [2 * ranks, expert_width], dtype=pl.INT32)
                 x_window = pld.window(x_window_buf, [grouped_cap, PACKED_WIDTH], dtype=pl.INT8)
                 y_window = pld.window(y_window_buf, [grouped_cap, D], dtype=pl.BF16)
-                hist_signal = pld.window(hist_signal_buf, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
+                hist_signal = pld.window(hist_signal_buf, [2 * ranks, SIGNAL_WIDTH], dtype=pl.INT32)
                 x_signal = pld.window(x_signal_buf, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
                 y_signal = pld.window(y_signal_buf, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
+                x_retired_signal = pld.window(x_retired_signal_buf, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
                 retired_signal = pld.window(retired_signal_buf, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
                 w13_signal = pld.window(w13_signal_buf, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
                 w2_signal = pld.window(w2_signal_buf, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
@@ -974,7 +1011,7 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
                     shared_w1[r], shared_w1_scale[r], shared_w3[r], shared_w3_scale[r],
                     shared_w2[r], shared_w2_scale[r],
                     x_next[round_id, r],
-                    hist, x_window, y_window, hist_signal, x_signal, y_signal,
+                    hist, x_window, y_window, hist_signal, x_signal, y_signal, x_retired_signal,
                     retired_signal, w13_signal, w2_signal, slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
                     layer_id, num_tokens, r, epoch, device=r,
                 )

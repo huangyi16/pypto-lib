@@ -45,13 +45,14 @@ def _directory_width(ranks, expert_width, slots, weight_waves):
 def exchange_route_histogram(
     indices: pl.Tensor, active_tokens: pl.Scalar[pl.INT32], hist: pld.DistributedTensor, hist_ready: pld.DistributedTensor,
     rank: pl.Scalar[pl.INDEX], epoch: pl.Scalar[pl.INT32],
-    inputs_ready: pl.Scalar[pl.TASK_ID], ranks: pl.constexpr, capacity: pl.constexpr, expert_width: pl.constexpr, topk: pl.constexpr,
+    ranks: pl.constexpr, capacity: pl.constexpr, expert_width: pl.constexpr, topk: pl.constexpr,
+    hist_base: pl.Scalar[pl.INDEX], hist_free: pl.Scalar[pl.TASK_ID],
 ):
     """Exchange one histogram page and return the block-local route ordinals and prefixes."""
     blocks = (capacity + TOKEN_TILE - 1) // TOKEN_TILE
     local_hist = pl.create_tensor([blocks, expert_width], dtype=pl.INT32)
     block_ordinals = pl.create_tensor([blocks, TOKEN_TILE * topk], dtype=pl.INT32)
-    with pl.spmd(blocks, name_hint="moonep_route_histogram", deps=[inputs_ready]) as histogram_done:
+    with pl.spmd(blocks, name_hint="moonep_route_histogram") as histogram_done:
         hist_block = pl.tile.get_block_idx()
         hist_start = hist_block * TOKEN_TILE
         hist_active = pl.cast(active_tokens, pl.INDEX)
@@ -79,25 +80,25 @@ def exchange_route_histogram(
             prefix_block_count = pl.load(local_hist, [prefix_block, prefix_start], [1, EXPERT_TILE])
             prefix_running = pl.add(prefix_running, prefix_block_count)
 
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_hist_reduce", deps=[histogram_done]) as reduced:
+    hist_row = hist_base + rank
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_hist_reduce", deps=[histogram_done, hist_free]) as reduced:
         total = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
         for block in pl.range(blocks):
             block_count = pl.load(local_hist, [block, 0], [1, expert_width])
             total = pl.add(total, block_count)
-        hist = pl.store(total, [rank, 0], hist)
+        hist = pl.store(total, [hist_row, 0], hist)
 
     with pl.spmd(ranks, name_hint="moonep_hist_publish", deps=[reduced]) as published:
         peer = pl.tile.get_block_idx()
         if peer != rank:
-            payload = pl.load(hist, [rank, 0], [1, expert_width])
-            pld.tile.remote_store(payload, hist, peer, [rank, 0])
-            pld.system.notify(hist_ready, peer, [rank, 0], epoch, op=pld.NotifyOp.Set)
+            pld.tensor.put(hist, peer, hist, [hist_row, 0], [hist_row, 0], [1, expert_width])
+            pld.system.notify(hist_ready, peer, [hist_row, 0], epoch, op=pld.NotifyOp.Set)
 
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_hist_wait",
                deps=[published], allow_early_resolve=False) as received:
         for wait_source in pl.range(ranks):
             if wait_source != rank:
-                pld.system.defer_wait(hist_ready, [wait_source, 0], epoch, cmp=pld.WaitCmp.Ge)
+                pld.system.defer_wait(hist_ready, [hist_base + wait_source, 0], epoch, cmp=pld.WaitCmp.Ge)
     return block_ordinals, block_prefix, prefix_done, received
 
 
@@ -119,10 +120,11 @@ def moonep_plan_borrow(
     expert_width: pl.constexpr, owner_width: pl.constexpr, slot_table_width: pl.constexpr,
     grouped_cap: pl.constexpr, min_copy_rows: pl.constexpr, max_donor_fanout: pl.constexpr,
     resident_slot: pl.Tensor, slot_transfer: pl.Tensor, weight_waves: pl.constexpr, slot_schedule: pl.Tensor,
-    route_capacity: pl.constexpr, arrival_rows: pl.constexpr,
+    route_capacity: pl.constexpr, arrival_rows: pl.constexpr, hist_base: pl.Scalar[pl.INDEX],
+    prev_plan_done: pl.Scalar[pl.TASK_ID],
 ):
     """Stage peak-rank migrations and publish the last globally improving set of transfers."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_plan_borrow", deps=[received]) as slot_ready:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_plan_borrow", deps=[received, prev_plan_done]) as slot_ready:
         zero = pl.const(0, pl.INT32)
         one = pl.const(1, pl.INT32)
         min_move = pl.max(one, min_copy_rows)
@@ -138,7 +140,7 @@ def moonep_plan_borrow(
 
         remaining = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
         for source in pl.range(ranks):
-            remaining = pl.add(remaining, pl.load(hist, [source, 0], [1, expert_width]))
+            remaining = pl.add(remaining, pl.load(hist, [hist_base + source, 0], [1, expert_width]))
         loads = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
         finish = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
         largest = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
@@ -184,7 +186,7 @@ def moonep_plan_borrow(
         cold_ok = global_largest >= min_move and spread >= 2 * min_copy_rows + margin
         hit_ok = has_hit != 0 and spread >= hit_gain
         if min_copy_rows <= route_capacity and min_copy_rows < 99999 and total_rows > 0 and (cold_ok or hit_ok):
-            counts = pl.load(hist, [0, 0], [ranks, expert_width])
+            counts = pl.load(hist, [hist_base, 0], [ranks, expert_width])
             fanout = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
             # A donor may serve a resident receiver without sending any weights.
             sending = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
@@ -530,20 +532,19 @@ def plan_routes(
     grouped_cap: pl.constexpr, min_copy_rows: pl.constexpr, home_groups: pl.Tensor,
     materialize_identity: pl.constexpr, max_donor_fanout: pl.constexpr,
     resident_slot: pl.Tensor, slot_transfer: pl.Tensor, weight_waves: pl.constexpr, slot_schedule: pl.Tensor,
-    arrival_rows: pl.constexpr,
+    arrival_rows: pl.constexpr, hist_base: pl.Scalar[pl.INDEX], prev_plan_done: pl.Scalar[pl.TASK_ID],
 ):
     """Choose the Home-only or borrowed layout and encode source route destinations."""
     plan_flags = pl.create_tensor([1, INDEX_WIDTH], dtype=pl.INT32)
     plan_done = moonep_plan_borrow(
         hist, allocation, slot_experts, plan_flags, received, ranks, experts_per_rank, slots, expert_width,
         owner_width, slot_table_width, grouped_cap, min_copy_rows, max_donor_fanout,
-        resident_slot, slot_transfer, weight_waves, slot_schedule, capacity * topk, arrival_rows,
+        resident_slot, slot_transfer, weight_waves, slot_schedule, capacity * topk, arrival_rows, hist_base, prev_plan_done,
     )
     active_rounds = pl.read(plan_flags, [0, 0])
     layout_tids = pl.array.create(1, pl.TASK_ID)
     edge_tids = pl.array.create(1, pl.TASK_ID)
     location_tids = pl.array.create(1, pl.TASK_ID)
-    slot_tids = pl.array.create(1, pl.TASK_ID)
     if active_rounds == 0:
         # The first token block has no earlier local routes. Reuse its zero prefix for earlier ranks.
         identity_prior = block_prefix[0:1, 0:expert_width]
@@ -552,6 +553,7 @@ def plan_routes(
             ranks, experts_per_rank, expert_width, owner_width, slot_table_width, materialize_identity,
             slot_transfer, slot_schedule, weight_waves,
             experts_per_rank if experts_per_rank % 8 == 0 else (experts_per_rank + 14) // 8 * 8,
+            hist_base,
         )
         identity_locations = _route_locations(
             indices, active_tokens, block_ordinals, block_prefix, bases, destinations, identity_prior,
@@ -561,12 +563,11 @@ def plan_routes(
         layout_tids[0] = identity_ready
         edge_tids[0] = identity_ready
         location_tids[0] = identity_locations
-        slot_tids[0] = identity_ready
     else:
         borrowed_layout, borrowed_edges, lookup = _borrowed_layout(
             hist, allocation, bases, slot_experts, edge_rows, plan_done, rank, ranks, experts_per_rank,
             slots, expert_width, owner_width, weight_waves,
-            _directory_width(ranks, expert_width, slots, weight_waves),
+            _directory_width(ranks, expert_width, slots, weight_waves), hist_base,
         )
         borrowed_locations = _route_locations(
             indices, active_tokens, block_ordinals, block_prefix, bases, destinations, lookup,
@@ -576,8 +577,7 @@ def plan_routes(
         layout_tids[0] = borrowed_layout
         edge_tids[0] = borrowed_edges
         location_tids[0] = borrowed_locations
-        slot_tids[0] = plan_done
-    return destinations, layout_tids[0], location_tids[0], edge_tids[0], slot_tids[0], active_rounds
+    return destinations, layout_tids[0], location_tids[0], edge_tids[0], plan_done, active_rounds
 
 
 @pl.jit.inline(auto_scope=False)
@@ -588,6 +588,7 @@ def _identity_plan(
     ranks: pl.constexpr, experts_per_rank: pl.constexpr, expert_width: pl.constexpr, owner_width: pl.constexpr,
     slot_table_width: pl.constexpr, materialize_identity: pl.constexpr,
     slot_transfer: pl.Tensor, slot_schedule: pl.Tensor, weight_waves: pl.constexpr, hist_width: pl.constexpr,
+    hist_base: pl.Scalar[pl.INDEX],
 ):
     with pl.spmd(ranks, name_hint="moonep_identity_plan", deps=[plan_done, prefix_done]) as ready:
         owner = pl.tile.get_block_idx()
@@ -603,7 +604,7 @@ def _identity_plan(
             if experts_per_rank % INDEX_WIDTH == 0:
                 if source == rank:
                     identity_prior = pl.store(totals, [0, owner_start], identity_prior)
-            owner_counts = pl.load(hist, [source, hist_start], [1, hist_width])
+            owner_counts = pl.load(hist, [hist_base + source, hist_start], [1, hist_width])
             totals = pl.add(totals, owner_counts)
         owner_bases = pl.tile.full([1, expert_width], dtype=pl.INT32, value=-1)
         groups = pl.tile.full([experts_per_rank, INDEX_WIDTH], dtype=pl.INT32, value=0)
@@ -624,11 +625,11 @@ def _identity_plan(
                 # One writer owns the prefix row when adjacent owners share a cache line.
                 prior = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
                 for earlier in pl.range(rank):
-                    earlier_counts = pl.load(hist, [earlier, 0], [1, expert_width])
+                    earlier_counts = pl.load(hist, [hist_base + earlier, 0], [1, expert_width])
                     prior = pl.add(prior, earlier_counts)
                 identity_prior = pl.store(prior, [0, 0], identity_prior)
 
-        source_counts = pl.load(hist, [owner, 0], [1, expert_width])
+        source_counts = pl.load(hist, [hist_base + owner, 0], [1, expert_width])
         edges = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
         for dst in pl.range(ranks):
             outgoing = pl.const(0, pl.INT32)
@@ -662,6 +663,7 @@ def _borrowed_layout(
     edge_rows: pl.Tensor, plan_done: pl.Scalar[pl.TASK_ID], rank: pl.Scalar[pl.INDEX],
     ranks: pl.constexpr, experts_per_rank: pl.constexpr, slots: pl.constexpr,
     expert_width: pl.constexpr, owner_width: pl.constexpr, weight_waves: pl.constexpr, directory_width: pl.constexpr,
+    hist_base: pl.Scalar[pl.INDEX],
 ):
     """Pack groups in bank order and intersect source excess with destination demand."""
     owner_allocation = pl.reshape(allocation, [ranks * ranks, owner_width])
@@ -693,7 +695,7 @@ def _borrowed_layout(
     with pl.spmd(ranks, name_hint="moonep_route_edges", deps=[plan_done]) as edges_done:
         src = pl.tile.get_block_idx()
         quotas = pl.load(owner_allocation, [0, 0], [ranks * ranks, owner_width])
-        counts = pl.load(hist, [0, 0], [ranks, expert_width])
+        counts = pl.load(hist, [hist_base, 0], [ranks, expert_width])
         # The local source writes every consumed header and segment in one persistent UB tile.
         directory = pl.tile.create([7, directory_width], dtype=pl.INT32)
         totals = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
@@ -830,8 +832,8 @@ def _make_test(ranks, capacity, experts_per_rank, topk, slots, min_copy_rows, ma
     @pl.jit
     def l2_route_plan(
         indices: pl.Tensor[[capacity, topk], pl.INT32], counts: pl.Tensor[[ranks], pl.INT32],
-        hist: pld.DistributedTensor[[ranks, expert_width], pl.INT32],
-        signals: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
+        hist: pld.DistributedTensor[[2 * ranks, expert_width], pl.INT32],
+        signals: pld.DistributedTensor[[2 * ranks, SIGNAL_WIDTH], pl.INT32],
         allocation: pl.Out[pl.Tensor[[ranks, ranks, owner_width], pl.INT32]],
         bases: pl.Out[pl.Tensor[[ranks, expert_width], pl.INT32]],
         slot_experts: pl.Out[pl.Tensor[[ranks, table_width], pl.INT32]],
@@ -840,10 +842,11 @@ def _make_test(ranks, capacity, experts_per_rank, topk, slots, min_copy_rows, ma
         rank: pl.Scalar[pl.INDEX],
     ):
         epoch = pl.const(1, pl.INT32)
+        hist_base = pl.cast(epoch, pl.INDEX) % 2 * ranks
         ready = pl.system.task_dummy(deps=[])
         active = pl.read(counts, [rank])
         ordinals, prefix, prefix_done, received = exchange_route_histogram(
-            indices, active, hist, signals, rank, epoch, ready, ranks, capacity, expert_width, topk,
+            indices, active, hist, signals, rank, epoch, ranks, capacity, expert_width, topk, hist_base, ready,
         )
         home_groups = pl.create_tensor([experts_per_rank, INDEX_WIDTH], dtype=pl.INT32)
         resident_slot = create_resident_slots(ranks, slots)
@@ -853,7 +856,7 @@ def _make_test(ranks, capacity, experts_per_rank, topk, slots, min_copy_rows, ma
             indices, active, hist, ordinals, prefix, allocation, bases, slot_experts, edge_rows, destinations,
             prefix_done, received, rank, ranks, capacity, experts_per_rank, topk, slots,
             expert_width, owner_width, table_width, grouped_cap, min_copy_rows, home_groups, True, max_donor_fanout,
-            resident_slot, slot_transfer, 1, slot_schedule, arrival_rows,
+            resident_slot, slot_transfer, 1, slot_schedule, arrival_rows, hist_base, ready,
         )
         return destinations
 
@@ -866,11 +869,11 @@ def _make_test(ranks, capacity, experts_per_rank, topk, slots, min_copy_rows, ma
         edge_rows: pl.Out[pl.Tensor[[ranks, ranks, INDEX_WIDTH], pl.INT32]],
         destinations: pl.Out[pl.Tensor[[ranks, capacity, INDEX_WIDTH], pl.INT32]],
     ):
-        hist_buffer = pld.alloc_window_buffer([ranks, expert_width], dtype=pl.INT32)
-        signals_buffer = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
+        hist_buffer = pld.alloc_window_buffer([2 * ranks, expert_width], dtype=pl.INT32)
+        signals_buffer = pld.alloc_window_buffer([2 * ranks, SIGNAL_WIDTH], dtype=pl.INT32)
         for rank in pl.range(pld.world_size()):
-            hist = pld.window(hist_buffer, [ranks, expert_width], dtype=pl.INT32)
-            signals = pld.window(signals_buffer, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
+            hist = pld.window(hist_buffer, [2 * ranks, expert_width], dtype=pl.INT32)
+            signals = pld.window(signals_buffer, [2 * ranks, SIGNAL_WIDTH], dtype=pl.INT32)
             l2_route_plan(
                 indices[rank], counts, hist, signals, allocation[rank], bases[rank], slot_experts[rank],
                 edge_rows[rank], destinations[rank], rank, device=rank,
