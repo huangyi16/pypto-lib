@@ -38,6 +38,9 @@ from prefill_moonep_weights import (
     publish_weight_wave, push_projection, stage_slot_projection, wait_weight_wave,
 )
 
+PACKED_AUX_BYTES = SCALE_PAD * 4
+PACKED_WIDTH = D + PACKED_AUX_BYTES
+
 
 def _make_moonep_expert_tile(grouped_capacity, width, row_tile, weight_from_nd=False):
     """Specialize both projections for one aligned row tile of a Home or Slot expert."""
@@ -56,8 +59,7 @@ def _make_moonep_expert_tile(grouped_capacity, width, row_tile, weight_from_nd=F
 
     @pl.jit.inline(auto_scope=False)
     def expert_tile(
-        x: pl.Tensor[[grouped_capacity, D], pl.INT8],
-        scale: pl.Tensor[[grouped_capacity, SCALE_PAD], pl.FP32],
+        x: pl.Tensor[[grouped_capacity, PACKED_WIDTH], pl.INT8],
         y: pl.Tensor[[grouped_capacity, D], pl.BF16],
         w1_in: pl.Tensor[[width, MOE_INTER, D], pl.INT8, W_LAYOUT], s1: pl.Tensor[[width, MOE_INTER], pl.FP32],
         w3_in: pl.Tensor[[width, MOE_INTER, D], pl.INT8, W_LAYOUT], s3: pl.Tensor[[width, MOE_INTER], pl.FP32],
@@ -91,26 +93,28 @@ def _make_moonep_expert_tile(grouped_capacity, width, row_tile, weight_from_nd=F
 
         h_tile_fp32 = pl.create_tensor([ROW_TILE, MOE_INTER], dtype=pl.FP32)
         h_tile_i8 = pl.create_tensor([ROW_TILE, MOE_INTER], dtype=pl.INT8)
-        h_tile_scale_dq = pl.create_tensor([ROW_TILE, 1], dtype=pl.FP32)
+        h_tile_scale_dq = pl.create_tensor([1, ROW_TILE], dtype=pl.FP32)
         with pl.spmd((ROW_TILE // VEC_ROW_TILE), name_hint="prefill_exp_gate_up_quant", deps=[w13_tid]) as w13_done:
             vector_row = pl.tile.get_block_idx() * VEC_ROW_TILE
             vector_flat_row = tile_row_start + vector_row
             vector_valid_rows = pl.min(VEC_ROW_TILE, pl.max(valid_rows - vector_row, 0))
-            x_scale_padded = scale[vector_flat_row : vector_flat_row + VEC_ROW_TILE, 0:SCALE_PAD]
+            aux_bytes = pl.load(x, [vector_flat_row, D], [VEC_ROW_TILE, PACKED_AUX_BYTES])
+            x_scale_padded = pl.reinterpret_view(aux_bytes, pl.FP32, shape=[VEC_ROW_TILE, SCALE_PAD])
             x_scale_transposed = pl.transpose(x_scale_padded, axis1=0, axis2=1)
             x_scale_tile = pl.reshape(x_scale_transposed[0:1, :], [VEC_ROW_TILE, 1])
-            row_amax = pl.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_AMAX_EPS)
+            row_amax = pl.tile.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_AMAX_EPS)
+            reduce_tmp = pl.tile.create([VEC_ROW_TILE, ACT_TILE], dtype=pl.FP32)
             for inter0 in pl.pipeline(0, MOE_INTER, ACT_TILE, stage=2):
-                gate_i32 = w13_tile_i32[vector_row : vector_row + VEC_ROW_TILE, inter0 : inter0 + ACT_TILE]
+                gate_i32 = pl.load(w13_tile_i32, [vector_row, inter0], [VEC_ROW_TILE, ACT_TILE])
                 up0 = MOE_INTER + inter0
-                up_i32 = w13_tile_i32[vector_row : vector_row + VEC_ROW_TILE, up0 : up0 + ACT_TILE]
+                up_i32 = pl.load(w13_tile_i32, [vector_row, up0], [VEC_ROW_TILE, ACT_TILE])
                 gate_fp32 = pl.cast(gate_i32, pl.FP32, mode="none")
                 gate_scaled = pl.row_expand_mul(gate_fp32, x_scale_tile)
-                gate_weight_scale = s1[expert : expert + 1, inter0 : inter0 + ACT_TILE]
+                gate_weight_scale = pl.load(s1, [expert, inter0], [1, ACT_TILE])
                 gate_fp32 = pl.col_expand_mul(gate_scaled, gate_weight_scale)
                 up_fp32 = pl.cast(up_i32, pl.FP32, mode="none")
                 up_scaled = pl.row_expand_mul(up_fp32, x_scale_tile)
-                up_weight_scale = s3[expert : expert + 1, inter0 : inter0 + ACT_TILE]
+                up_weight_scale = pl.load(s3, [expert, inter0], [1, ACT_TILE])
                 up_fp32 = pl.col_expand_mul(up_scaled, up_weight_scale)
                 if SWIGLU_LIMIT > 0.0:
                     gate_fp32 = pl.minimum(gate_fp32, SWIGLU_LIMIT)
@@ -119,20 +123,21 @@ def _make_moonep_expert_tile(grouped_capacity, width, row_tile, weight_from_nd=F
                 activated_chunk = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
                 h_valid = pl.set_validshape(activated_chunk, vector_valid_rows, ACT_TILE)
                 h_padded = pl.fillpad(h_valid, pad_value=pl.PadValue.zero)
-                h_tile_fp32[vector_row : vector_row + VEC_ROW_TILE, inter0 : inter0 + ACT_TILE] = h_padded
+                h_tile_fp32 = pl.store(h_padded, [vector_row, inter0], h_tile_fp32)
                 h_abs = pl.maximum(h_padded, pl.neg(h_padded))
-                row_amax = pl.maximum(row_amax, pl.reshape(pl.row_max(h_abs), [1, VEC_ROW_TILE]))
-            quant_scale = pl.div(pl.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_SCALE_MAX), row_amax)
-            dequant_scale = pl.reshape(pl.recip(quant_scale), [VEC_ROW_TILE, 1])
-            h_tile_scale_dq[vector_row : vector_row + VEC_ROW_TILE, :] = dequant_scale
+                chunk_amax = pl.row_max(h_abs, reduce_tmp)
+                row_amax = pl.maximum(row_amax, pl.reshape(chunk_amax, [1, VEC_ROW_TILE]))
+            scale_max = pl.tile.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_SCALE_MAX)
+            quant_scale = pl.div(scale_max, row_amax)
+            h_tile_scale_dq = pl.store(pl.recip(quant_scale), [0, vector_row], h_tile_scale_dq)
             quant_scale_col = pl.reshape(quant_scale, [VEC_ROW_TILE, 1])
             for k0 in pl.pipeline(0, MOE_INTER, H_QUANT_TILE, stage=2):
-                h_quant_chunk = h_tile_fp32[vector_row : vector_row + VEC_ROW_TILE, k0 : k0 + H_QUANT_TILE]
+                h_quant_chunk = pl.load(h_tile_fp32, [vector_row, k0], [VEC_ROW_TILE, H_QUANT_TILE])
                 h_scaled = pl.row_expand_mul(h_quant_chunk, quant_scale_col)
                 h_i32 = pl.cast(h_scaled, target_type=pl.INT32, mode="rint")
                 h_fp16 = pl.cast(h_i32, target_type=pl.FP16, mode="round")
                 quantized = pl.cast(h_fp16, target_type=pl.INT8, mode="trunc")
-                h_tile_i8[vector_row : vector_row + VEC_ROW_TILE, k0 : k0 + H_QUANT_TILE] = quantized
+                h_tile_i8 = pl.store(quantized, [vector_row, k0], h_tile_i8)
 
         y_i32 = pl.create_tensor([ROW_TILE, D], dtype=pl.INT32)
         with pl.spmd(
@@ -159,19 +164,21 @@ def _make_moonep_expert_tile(grouped_capacity, width, row_tile, weight_from_nd=F
             block = grid_block % blocks_per_row
             vector_flat_row = tile_row_start + vector_row
             d_base = block * (W2_ACT_INNER * OUTPUT_ACT_TILE)
-            scale_padded = scale[vector_flat_row : vector_flat_row + VEC_ROW_TILE, 0:SCALE_PAD]
+            aux_bytes = pl.load(x, [vector_flat_row, D], [VEC_ROW_TILE, PACKED_AUX_BYTES])
+            scale_padded = pl.reinterpret_view(aux_bytes, pl.FP32, shape=[VEC_ROW_TILE, SCALE_PAD])
             scale_transposed = pl.transpose(scale_padded, axis1=0, axis2=1)
             weight_col = pl.reshape(scale_transposed[1:2, :], [VEC_ROW_TILE, 1])
-            row_scale = pl.mul(h_tile_scale_dq[vector_row : vector_row + VEC_ROW_TILE, :], weight_col)
+            dequant_scale = pl.load(h_tile_scale_dq, [0, vector_row], [1, VEC_ROW_TILE])
+            row_scale = pl.mul(pl.reshape(dequant_scale, [VEC_ROW_TILE, 1]), weight_col)
             for inner in pl.pipeline(W2_ACT_INNER, stage=2):
                 d0 = d_base + inner * OUTPUT_ACT_TILE
-                y_chunk_i32 = y_i32[vector_row : vector_row + VEC_ROW_TILE, d0 : d0 + OUTPUT_ACT_TILE]
+                y_chunk_i32 = pl.load(y_i32, [vector_row, d0], [VEC_ROW_TILE, OUTPUT_ACT_TILE])
                 y_fp32 = pl.cast(y_chunk_i32, target_type=pl.FP32, mode="none")
                 y_scaled = pl.row_expand_mul(y_fp32, row_scale)
-                output_weight_scale = s2[expert : expert + 1, d0 : d0 + OUTPUT_ACT_TILE]
+                output_weight_scale = pl.load(s2, [expert, d0], [1, OUTPUT_ACT_TILE])
                 y_fp32 = pl.col_expand_mul(y_scaled, output_weight_scale)
                 y_bf16 = pl.cast(y_fp32, pl.BF16, mode="rint")
-                y_tile[vector_row : vector_row + VEC_ROW_TILE, d0 : d0 + OUTPUT_ACT_TILE] = y_bf16
+                y_tile = pl.store(y_bf16, [vector_row, d0], y_tile)
         return w2_act_tid
 
     return expert_tile
@@ -192,19 +199,27 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
 
     @pl.jit.inline(auto_scope=False)
     def run_expert_bank(
-        x_window: pl.Tensor, scale_window: pl.Tensor, groups: pl.Tensor, y_window: pl.Tensor,
+        x_window: pl.Tensor, groups: pl.Tensor, y_window: pl.Tensor,
         w1: pl.Tensor[[width, MOE_INTER, D], pl.INT8, W_LAYOUT], s1: pl.Tensor,
         w3: pl.Tensor[[width, MOE_INTER, D], pl.INT8, W_LAYOUT], s3: pl.Tensor,
         w2: pl.Tensor[[width, D, MOE_INTER], pl.INT8, W_LAYOUT], s2: pl.Tensor,
         groups_ready: pl.Scalar[pl.TASK_ID], dispatched: pl.Scalar[pl.TASK_ID], previous: pl.Scalar[pl.TASK_ID],
+        cold_slot: pl.Scalar[pl.INDEX],
         w13_available: pl.Scalar[pl.TASK_ID], w2_available: pl.Scalar[pl.TASK_ID],
     ) -> pl.Scalar[pl.TASK_ID]:
         # Clear padding while dispatch fills live rows of the same groups.
         tail_start = pl.system.task_dummy(deps=[groups_ready, previous])
-        tails_ready = zero_tail_scales(groups, scale_window, tail_start, width, SCALE_PAD)
-        input_ready = pl.system.task_dummy(deps=[tails_ready, dispatched, w13_available])
+        tails_ready = zero_tail_scales(groups, x_window, tail_start, width, D, PACKED_AUX_BYTES)
+        rows_ready = pl.system.task_dummy(deps=[tails_ready, dispatched])
         expert_done = pl.array.create(width, pl.TASK_ID)
         for expert in pl.parallel(width):
+            # A resident slot has no projection producer in this wave.
+            input_ready = rows_ready
+            w2_dep = None
+            if weight_from_nd:
+                if expert == cold_slot:
+                    input_ready = pl.system.task_dummy(deps=[tails_ready, dispatched, w13_available])
+                    w2_dep = w2_available
             flat_base = pl.cast(pl.read(groups, [expert, 0]), pl.INDEX)
             n_rows = pl.cast(pl.read(groups, [expert, 1]), pl.INDEX)
             tile192 = pl.cast((n_rows + 15) // 16 * 16 == 192, pl.INDEX)
@@ -221,8 +236,8 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
                 valid = pl.min(n_rows - offset, 192)
                 with pl.scope():
                     done = expert_m192(
-                        x_window, scale_window, y_window, w1, s1, w3, s3, w2, s2,
-                        flat_base + offset, expert, valid, input_ready, w2_available,
+                        x_window, y_window, w1, s1, w3, s3, w2, s2,
+                        flat_base + offset, expert, valid, input_ready, w2_dep,
                     )
                     tile_done[tile] = done
             for tile in pl.parallel(main_tiles):
@@ -230,8 +245,8 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
                 valid = pl.min(n_rows - offset, 128)
                 with pl.scope():
                     done = expert_m128(
-                        x_window, scale_window, y_window, w1, s1, w3, s3, w2, s2,
-                        flat_base + offset, expert, valid, input_ready, w2_available,
+                        x_window, y_window, w1, s1, w3, s3, w2, s2,
+                        flat_base + offset, expert, valid, input_ready, w2_dep,
                     )
                     tile_done[tile192 + tile] = done
             for tile in pl.parallel(tail96):
@@ -239,8 +254,8 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
                 valid = pl.min(n_rows - offset, 96)
                 with pl.scope():
                     done = expert_m96(
-                        x_window, scale_window, y_window, w1, s1, w3, s3, w2, s2,
-                        flat_base + offset, expert, valid, input_ready, w2_available,
+                        x_window, y_window, w1, s1, w3, s3, w2, s2,
+                        flat_base + offset, expert, valid, input_ready, w2_dep,
                     )
                     tile_done[tile192 + main_tiles + tile] = done
             for tile in pl.parallel(tail64):
@@ -248,8 +263,8 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
                 valid = pl.min(n_rows - offset, 64)
                 with pl.scope():
                     done = expert_m64(
-                        x_window, scale_window, y_window, w1, s1, w3, s3, w2, s2,
-                        flat_base + offset, expert, valid, input_ready, w2_available,
+                        x_window, y_window, w1, s1, w3, s3, w2, s2,
+                        flat_base + offset, expert, valid, input_ready, w2_dep,
                     )
                     tile_done[tile192 + main_tiles + tail96 + tile] = done
             for tile in pl.parallel(tail32):
@@ -257,8 +272,8 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
                 valid = pl.min(n_rows - offset, 32)
                 with pl.scope():
                     done = expert_m32(
-                        x_window, scale_window, y_window, w1, s1, w3, s3, w2, s2,
-                        flat_base + offset, expert, valid, input_ready, w2_available,
+                        x_window, y_window, w1, s1, w3, s3, w2, s2,
+                        flat_base + offset, expert, valid, input_ready, w2_dep,
                     )
                     tile_done[tile192 + main_tiles + tail96 + tail64 + tile] = done
             for tile in pl.parallel(tail16):
@@ -266,12 +281,12 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
                 valid = pl.min(n_rows - offset, 16)
                 with pl.scope():
                     done = expert_m16(
-                        x_window, scale_window, y_window, w1, s1, w3, s3, w2, s2,
-                        flat_base + offset, expert, valid, input_ready, w2_available,
+                        x_window, y_window, w1, s1, w3, s3, w2, s2,
+                        flat_base + offset, expert, valid, input_ready, w2_dep,
                     )
                     tile_done[tile192 + main_tiles + tail96 + tail64 + tail32 + tile] = done
             expert_done[expert] = pl.system.task_dummy(deps=[tile_done])
-        completed = pl.system.task_dummy(deps=[expert_done, input_ready, w2_available])
+        completed = pl.system.task_dummy(deps=[expert_done, rows_ready])
         return completed
 
     return run_expert_bank
@@ -306,6 +321,7 @@ def make_bank_groups(
 
 def make_moonep_prefill_tile(
     capacity, ranks, experts_per_rank, slots=4, workers_per_slot=4, min_copy_rows=0, max_donor_fanout=2, weight_waves=1,
+    arrival_rows=0,
 ):
     """Specialize both physical expert banks and the direct-address receive windows."""
     if capacity <= 0 or capacity % T:
@@ -316,6 +332,8 @@ def make_moonep_prefill_tile(
         raise ValueError("invalid slot count, projection worker count, copy threshold, or donor fanout")
     if weight_waves < 1:
         raise ValueError("weight_waves must be positive")
+    if arrival_rows < 0:
+        raise ValueError("arrival_rows must be nonnegative")
     grouped_cap = grouped_capacity(ranks, capacity, experts_per_rank, TOPK, min_copy_rows)
     borrowing_enabled = min_copy_rows <= ranks * capacity * TOPK and min_copy_rows < 99999
     local_slots = slots if borrowing_enabled else 1
@@ -331,13 +349,11 @@ def make_moonep_prefill_tile(
         @pl.jit.inline(auto_scope=False)
         def run_slot_wave(
             x_window: pld.DistributedTensor,
-            scale_window: pld.DistributedTensor,
             y_window: pld.DistributedTensor,
             allocation: pl.Tensor,
             bases: pl.Tensor,
             slot_table: pl.Tensor,
-            slot_transfer: pl.Tensor,
-            slot_schedule: pl.Tensor,
+            cold_slot: pl.Scalar[pl.INDEX],
             slot_w1: pld.DistributedTensor,
             slot_s1: pld.DistributedTensor,
             slot_w3: pld.DistributedTensor,
@@ -363,37 +379,32 @@ def make_moonep_prefill_tile(
             stage_tids = pl.array.create(2, pl.TASK_ID)
             stage_tids[0] = w13_ready
             stage_tids[1] = w2_ready
-            if pl.read(slot_schedule, [rank, wave, 1]) != 0:
+            if cold_slot >= 0:
                 w1_staged = stage_slot_projection(
-                    slot_w1, local_w1, slot_table, slot_transfer, rank, wave, w13_ready,
-                    slots, slot_width, MOE_INTER, D, 8, 16,
+                    slot_w1, local_w1, cold_slot, w13_ready, MOE_INTER, D, 8, 16,
                 )
                 w3_staged = stage_slot_projection(
-                    slot_w3, local_w3, slot_table, slot_transfer, rank, wave, w13_ready,
-                    slots, slot_width, MOE_INTER, D, 8, 16,
+                    slot_w3, local_w3, cold_slot, w13_ready, MOE_INTER, D, 8, 16,
                 )
                 stage_tids[0] = pl.system.task_dummy(deps=[w1_staged, w3_staged])
                 stage_tids[1] = stage_slot_projection(
-                    slot_w2, local_w2, slot_table, slot_transfer, rank, wave, w2_ready,
-                    slots, slot_width, D, MOE_INTER, 8, 32,
+                    slot_w2, local_w2, cold_slot, w2_ready, D, MOE_INTER, 8, 32,
                 )
             w13_staged = stage_tids[0]
             w2_staged = stage_tids[1]
             return slot_bank(
-                x_window, scale_window, groups, y_window, local_w1, slot_s1, local_w3, slot_s3, local_w2, slot_s2,
-                groups_ready, dispatched, prev_slot, w13_staged, w2_staged,
+                x_window, groups, y_window, local_w1, slot_s1, local_w3, slot_s3, local_w2, slot_s2,
+                groups_ready, dispatched, prev_slot, cold_slot, w13_staged, w2_staged,
             )
     else:
         @pl.jit.inline(auto_scope=False)
         def run_slot_wave(
             x_window: pld.DistributedTensor,
-            scale_window: pld.DistributedTensor,
             y_window: pld.DistributedTensor,
             allocation: pl.Tensor,
             bases: pl.Tensor,
             slot_table: pl.Tensor,
-            slot_transfer: pl.Tensor,
-            slot_schedule: pl.Tensor,
+            cold_slot: pl.Scalar[pl.INDEX],
             slot_w1: pld.DistributedTensor,
             slot_s1: pld.DistributedTensor,
             slot_w3: pld.DistributedTensor,
@@ -436,7 +447,6 @@ def make_moonep_prefill_tile(
         ffn_out: pl.Tensor[[capacity, D], pl.BF16],
         hist: pld.DistributedTensor,
         x_window: pld.DistributedTensor,
-        scale_window: pld.DistributedTensor,
         y_window: pld.DistributedTensor,
         hist_signal: pld.DistributedTensor,
         x_signal: pld.DistributedTensor,
@@ -494,10 +504,10 @@ def make_moonep_prefill_tile(
             indices, active_tokens, hist, ordinals, prefix, allocation, bases, slot_table, edges, locations,
             prefix_done, hist_done, rank, ranks, capacity, experts_per_rank, TOPK, slots, expert_width,
             owner_width, weight_waves * slot_width, grouped_cap, min_copy_rows, home_groups, False, max_donor_fanout,
-            resident_slot, slot_transfer, weight_waves, slot_schedule,
+            resident_slot, slot_transfer, weight_waves, slot_schedule, arrival_rows,
         )
         dispatched = dispatch_token_rows(
-            x_norm_i8, x_norm_scale, route_weights, locations, active_tokens, edges, x_window, scale_window,
+            x_norm_i8, x_norm_scale, route_weights, locations, active_tokens, edges, x_window,
             x_signal, rank, epoch, locations_ready, edges_ready, ranks, grouped_cap, TOPK, D, SCALE_PAD,
         )
 
@@ -528,24 +538,20 @@ def make_moonep_prefill_tile(
                 weight_tids[1] = wave_reuse
                 if wave < wave_limit:
                     for peer in pl.range(ranks):
-                        donor = pl.read(slot_schedule, [peer, wave, 0])
-                        needs_push = pl.read(slot_schedule, [peer, wave, 1])
-                        if donor == rank and needs_push != 0:
+                        if pl.read(slot_schedule, [peer, wave, 0]) == rank:
+                            cold_slot = pl.cast(pl.read(slot_schedule, [peer, wave, 1]), pl.INDEX)
                             sent1 = push_projection(
-                                routed_w1, routed_w1_scale, slot_table, slot_w1, slot_s1, rank, peer, wave,
-                                wave_reuse, experts_per_rank, slots, slot_width, MOE_INTER, D, MOE_INTER,
-                                workers_per_slot, 64, slot_transfer,
+                                routed_w1, routed_w1_scale, slot_table, slot_w1, slot_s1, peer, wave, cold_slot,
+                                wave_reuse, experts_per_rank, slot_width, MOE_INTER, D, MOE_INTER, workers_per_slot, 64,
                             )
                             sent3 = push_projection(
-                                routed_w3, routed_w3_scale, slot_table, slot_w3, slot_s3, rank, peer, wave,
-                                wave_reuse, experts_per_rank, slots, slot_width, MOE_INTER, D, MOE_INTER,
-                                workers_per_slot, 64, slot_transfer,
+                                routed_w3, routed_w3_scale, slot_table, slot_w3, slot_s3, peer, wave, cold_slot,
+                                wave_reuse, experts_per_rank, slot_width, MOE_INTER, D, MOE_INTER, workers_per_slot, 64,
                             )
                             w13_pushed = pl.system.task_dummy(deps=[sent1, sent3])
                             sent2 = push_projection(
-                                routed_w2, routed_w2_scale, slot_table, slot_w2, slot_s2, rank, peer, wave,
-                                w13_pushed, experts_per_rank, slots, slot_width, D, MOE_INTER, D,
-                                workers_per_slot, 64, slot_transfer,
+                                routed_w2, routed_w2_scale, slot_table, slot_w2, slot_s2, peer, wave, cold_slot,
+                                w13_pushed, experts_per_rank, slot_width, D, MOE_INTER, D, workers_per_slot, 64,
                             )
                             published = publish_weight_wave(
                                 w13_signal, w2_signal, rank, peer, ticket, sent1, sent3, sent2,
@@ -555,7 +561,7 @@ def make_moonep_prefill_tile(
                             push_done[0] = pushes
 
                     my_donor = pl.cast(pl.read(slot_schedule, [rank, wave, 0]), pl.INDEX)
-                    if pl.read(slot_schedule, [rank, wave, 1]) != 0:
+                    if my_donor >= 0:
                         arrived13 = wait_weight_wave(w13_signal, my_donor, ticket, wave_reuse)
                         arrived2 = wait_weight_wave(w2_signal, my_donor, ticket, wave_reuse)
                         weight_tids[0] = arrived13
@@ -563,20 +569,21 @@ def make_moonep_prefill_tile(
 
                 if wave == 0:
                     home_written = home_bank(
-                        x_window, scale_window, home_groups, y_window, routed_w1, routed_w1_scale,
+                        x_window, home_groups, y_window, routed_w1, routed_w1_scale,
                         routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-                        home_ready, dispatched, reuse_ready, home_ready, home_ready,
+                        home_ready, dispatched, reuse_ready, -1, home_ready, home_ready,
                     )
                     home_done[0] = home_written
 
                 if wave < wave_limit:
-                    if pl.read(slot_schedule, [rank, wave, 0]) >= 0:
+                    if pl.read(slot_schedule, [rank, wave, 2]) != 0:
+                        my_cold_slot = pl.cast(pl.read(slot_schedule, [rank, wave, 1]), pl.INDEX)
                         w13_ready = weight_tids[0]
                         w2_ready = weight_tids[1]
                         prev_slot = slot_done[0]
                         wave_written = run_slot_wave(
-                            x_window, scale_window, y_window, allocation, bases, slot_table, slot_transfer,
-                            slot_schedule, slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
+                            x_window, y_window, allocation, bases, slot_table, my_cold_slot,
+                            slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
                             local_w1, local_w3, local_w2, rank, wave, layout_done, dispatched, prev_slot,
                             w13_ready, w2_ready,
                         )
@@ -610,10 +617,12 @@ def make_moonep_prefill_tile(
 
 def make_prefill_moonep_local(
     capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weight_waves=1,
+    arrival_rows=0,
 ):
     """Specialize the MoonEP layer for one local prefill wave capacity."""
     prefill_moonep_tile = make_moonep_prefill_tile(
         capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows, max_donor_fanout, weight_waves,
+        arrival_rows,
     )
     borrowing_enabled = min_copy_rows <= ranks * capacity * TOPK and min_copy_rows < 99999
     local_slots = slots if borrowing_enabled else 1
@@ -652,7 +661,6 @@ def make_prefill_moonep_local(
         ffn_out_local: pl.Tensor[[PREFILL_LOCAL_T_DYN, D], pl.BF16],
         hist: pld.DistributedTensor,
         x_window: pld.DistributedTensor,
-        scale_window: pld.DistributedTensor,
         y_window: pld.DistributedTensor,
         hist_signal: pld.DistributedTensor,
         x_signal: pld.DistributedTensor,
@@ -689,9 +697,10 @@ def make_prefill_moonep_local(
         num_waves_i32 = pl.cast(num_waves, pl.INT32)
         rank = pl.cast(my_rank, pl.INDEX)
         resident_slot = create_resident_slots(ranks, slots)
-        local_w1 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8)
-        local_w3 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8)
-        local_w2 = pl.create_tensor([local_slots, local_dim, local_inter], dtype=pl.INT8)
+        # Stage and retirement tickets order each physical slot across waves.
+        local_w1 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8, manual_dep=True)
+        local_w3 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8, manual_dep=True)
+        local_w2 = pl.create_tensor([local_slots, local_dim, local_inter], dtype=pl.INT8, manual_dep=True)
         for wave in pl.range(num_waves):
             wave_i32 = pl.cast(wave, pl.INT32)
             moe_epoch = layer_id * num_waves_i32 + wave_i32 + pl.const(1, pl.INT32)
@@ -758,7 +767,7 @@ def make_prefill_moonep_local(
                     x_mixed_wave, norm_w, gate_w, gate_bias, tid2eid, input_ids_wave,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                    ffn_wave, hist, x_window, scale_window, y_window,
+                    ffn_wave, hist, x_window, y_window,
                     hist_signal, x_signal, y_signal, retired_signal, w13_signal, w2_signal,
                     slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
                     local_w1, local_w3, local_w2,
@@ -819,7 +828,7 @@ def clear_moonep_signals(
     return cleared_tid
 
 
-def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weight_waves=1):
+def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weight_waves=1, arrival_rows=0):
     ranks = N_RANKS
     expert_width = (N_EXPERTS_GLOBAL + 15) // 16 * 16
     grouped_cap = grouped_capacity(ranks, T, N_LOCAL, TOPK, min_copy_rows)
@@ -827,7 +836,9 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
     local_slots = slots if borrowing_enabled else 1
     local_inter = MOE_INTER if borrowing_enabled else 1
     local_dim = D if borrowing_enabled else 1
-    tile = make_moonep_prefill_tile(T, ranks, N_LOCAL, slots, workers_per_slot, min_copy_rows, max_donor_fanout, weight_waves)
+    tile = make_moonep_prefill_tile(
+        T, ranks, N_LOCAL, slots, workers_per_slot, min_copy_rows, max_donor_fanout, weight_waves, arrival_rows,
+    )
 
     @pl.jit
     def moonep_layer(
@@ -856,8 +867,7 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
         # final output
         x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
         hist: pld.DistributedTensor[[ranks, expert_width], pl.INT32],
-        x_window: pld.DistributedTensor[[grouped_cap, D], pl.INT8],
-        scale_window: pld.DistributedTensor[[grouped_cap, SCALE_PAD], pl.FP32],
+        x_window: pld.DistributedTensor[[grouped_cap, PACKED_WIDTH], pl.INT8],
         y_window: pld.DistributedTensor[[grouped_cap, D], pl.BF16],
         hist_signal: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
         x_signal: pld.DistributedTensor[[ranks, SIGNAL_WIDTH], pl.INT32],
@@ -880,15 +890,15 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
         hc_pre(x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, x_mixed, post, comb)
         ffn_out = pl.create_tensor([T, D], dtype=pl.BF16)
         resident_slot = create_resident_slots(ranks, slots)
-        local_w1 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8)
-        local_w3 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8)
-        local_w2 = pl.create_tensor([local_slots, local_dim, local_inter], dtype=pl.INT8)
+        local_w1 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8, manual_dep=True)
+        local_w3 = pl.create_tensor([local_slots, local_inter, local_dim], dtype=pl.INT8, manual_dep=True)
+        local_w2 = pl.create_tensor([local_slots, local_dim, local_inter], dtype=pl.INT8, manual_dep=True)
         inputs_ready = pl.system.task_dummy(deps=[])
         tile(
             x_mixed, norm_w, gate_w, gate_bias, tid2eid, input_ids,
             routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
             shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-            ffn_out, hist, x_window, scale_window, y_window, hist_signal, x_signal, y_signal,
+            ffn_out, hist, x_window, y_window, hist_signal, x_signal, y_signal,
             retired_signal, w13_signal, w2_signal, slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
             local_w1, local_w3, local_w2, resident_slot, layer_id, num_tokens, rank, epoch, inputs_ready,
         )
@@ -924,8 +934,7 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
         epoch_base: pl.Scalar[pl.INT32],
     ):
         hist_buf = pld.alloc_window_buffer([ranks, expert_width], dtype=pl.INT32)
-        x_window_buf = pld.alloc_window_buffer([grouped_cap, D], dtype=pl.INT8)
-        scale_window_buf = pld.alloc_window_buffer([grouped_cap, SCALE_PAD], dtype=pl.FP32)
+        x_window_buf = pld.alloc_window_buffer([grouped_cap, PACKED_WIDTH], dtype=pl.INT8)
         y_window_buf = pld.alloc_window_buffer([grouped_cap, D], dtype=pl.BF16)
         hist_signal_buf = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
         x_signal_buf = pld.alloc_window_buffer([ranks, SIGNAL_WIDTH], dtype=pl.INT32)
@@ -943,8 +952,7 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
             epoch = pl.cast(epoch_base + round_id, pl.INT32)
             for r in pl.range(pld.world_size()):
                 hist = pld.window(hist_buf, [ranks, expert_width], dtype=pl.INT32)
-                x_window = pld.window(x_window_buf, [grouped_cap, D], dtype=pl.INT8)
-                scale_window = pld.window(scale_window_buf, [grouped_cap, SCALE_PAD], dtype=pl.FP32)
+                x_window = pld.window(x_window_buf, [grouped_cap, PACKED_WIDTH], dtype=pl.INT8)
                 y_window = pld.window(y_window_buf, [grouped_cap, D], dtype=pl.BF16)
                 hist_signal = pld.window(hist_signal_buf, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
                 x_signal = pld.window(x_signal_buf, [ranks, SIGNAL_WIDTH], dtype=pl.INT32)
@@ -966,7 +974,7 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
                     shared_w1[r], shared_w1_scale[r], shared_w3[r], shared_w3_scale[r],
                     shared_w2[r], shared_w2_scale[r],
                     x_next[round_id, r],
-                    hist, x_window, scale_window, y_window, hist_signal, x_signal, y_signal,
+                    hist, x_window, y_window, hist_signal, x_signal, y_signal,
                     retired_signal, w13_signal, w2_signal, slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
                     layer_id, num_tokens, r, epoch, device=r,
                 )
@@ -1062,6 +1070,9 @@ def main():
     parser.add_argument("--num-tokens", type=int, default=T)
     parser.add_argument("--routing", choices=("uniform", "balanced", "real", "skewed"), default="uniform")
     parser.add_argument("--min-copy-rows", type=int, default=0)
+    parser.add_argument("--moonep-arrival-rows", "--arrival-rows", dest="arrival_rows", type=int,
+                        default=os.environ.get("PYPTO_DSPARK_MOONEP_ARRIVAL_ROWS", "0"),
+                        help="cold W13 arrival in rows (0 uses min(640, 2 * min_copy_rows))")
     parser.add_argument("--weight-waves", type=int, default=1, help="maximum weight rounds within a token wave")
     parser.add_argument("--slots", type=int, default=4)
     parser.add_argument("--workers-per-slot", type=int, default=2)
@@ -1086,7 +1097,8 @@ def main():
     specs = build_moonep_specs(args.layer_id, args.num_tokens, args.routing)
     specs.append(ScalarSpec("epoch_base", torch.int32, 1, compile_runtime=True, benchmark_step=MOE_ROUNDS))
     result = run(
-        fn=_make_layer(args.slots, args.workers_per_slot, args.min_copy_rows, args.max_donor_fanout, args.weight_waves),
+        fn=_make_layer(args.slots, args.workers_per_slot, args.min_copy_rows,
+                       args.max_donor_fanout, args.weight_waves, args.arrival_rows),
         specs=specs, golden_fn=golden_moe_rounds, compile_only=args.compile_only,
         compare_fn={"x_next": ratio_reldiff(diff_thd=3e-3, pct_thd=0.05)},
         config=dict(backend_type=args.platform, execution_mode=args.sim, ring_heap=MOE_RING_HEAP,

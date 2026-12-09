@@ -134,6 +134,8 @@ def _add_prefill_ep_options(parser):
                         default=env.get("PYPTO_DSPARK_PREFILL_EP_BACKEND", "native"))
     parser.add_argument("--moonep-min-copy-rows", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_MIN_COPY_ROWS", "384"))
+    parser.add_argument("--moonep-arrival-rows", type=int, default=env.get("PYPTO_DSPARK_MOONEP_ARRIVAL_ROWS", "0"),
+                        help="cold W13 arrival in rows (0 uses min(640, 2 * min_copy_rows))")
     parser.add_argument("--moonep-slots", type=int, default=env.get("PYPTO_DSPARK_MOONEP_SLOTS", "2"))
     parser.add_argument("--moonep-weight-waves", type=int, default=env.get("PYPTO_DSPARK_MOONEP_WEIGHT_WAVES", "1"),
                         help="maximum sequential weight loads per physical slot within a token wave")
@@ -151,14 +153,13 @@ if PREFILL_EP_BACKEND not in ("native", "moonep"):
     raise ValueError(f"Unknown prefill EP backend {PREFILL_EP_BACKEND!r}")
 
 if PREFILL_EP_BACKEND == "moonep":
-    from prefill_moonep_device import clear_moonep_signals, make_prefill_moonep_local
+    from prefill_moonep_device import PACKED_WIDTH, clear_moonep_signals, make_prefill_moonep_local
     from prefill_moonep_plan import SIGNAL_WIDTH, grouped_capacity
-    from moe import PREFILL_MOE_EXPERT_SCALE_PAD
 
     prefill_moonep_local = make_prefill_moonep_local(
         PREFILL_MOE_T_TILE, N_RANKS, N_LOCAL, _ep_options.moonep_slots,
         _ep_options.moonep_workers_per_slot, _ep_options.moonep_min_copy_rows,
-        _ep_options.moonep_max_donor_fanout, _ep_options.moonep_weight_waves,
+        _ep_options.moonep_max_donor_fanout, _ep_options.moonep_weight_waves, _ep_options.moonep_arrival_rows,
     )
 
 
@@ -183,8 +184,7 @@ def _with_prefill_ep_windows(function):
     # Each CHIP window parameter has its own buffer and distributed view.
     windows = [
         ("hist", [N_RANKS, expert_width], "INT32"),
-        ("x_window", [rows, D], "INT8"),
-        ("scale_window", [rows, PREFILL_MOE_EXPERT_SCALE_PAD], "FP32"),
+        ("x_window", [rows, PACKED_WIDTH], "INT8"),
         ("y_window", [rows, D], "BF16"),
         *((name, [N_RANKS, SIGNAL_WIDTH], "INT32") for name in signals),
         ("slot_w1", [slots * MOE_INTER, D], "INT8"), ("slot_s1", [slots, MOE_INTER], "FP32"),

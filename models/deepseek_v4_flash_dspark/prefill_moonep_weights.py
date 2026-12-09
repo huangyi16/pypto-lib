@@ -9,9 +9,8 @@
 # ci: devices=2
 """Exchange one DSpark W8A8 expert per rank and measure MoonEP push or expert compute.
 
-The planner assigns one donor per destination and weight wave. Transfer bits
-select the cold slots owned by that donor. Payload windows hold physical
-NZ bytes in 2D ND storage. Scales are ordinary FP32 rows.
+Each destination receives at most one cold slot per weight wave. Payload
+windows hold physical NZ bytes in 2D ND storage. Scales are ordinary FP32 rows.
 """
 
 from math import gcd
@@ -36,23 +35,18 @@ AUDIT_BYTES = 3 * WEIGHT_BYTES + 4 * (2 * INTER + D)
 def push_projection(
     payload: pl.Tensor, scale: pl.Tensor, slot_table: pl.Tensor,
     payload_slots: pld.DistributedTensor, scale_slots: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INDEX], peer: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX],
+    peer: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX], cold_slot: pl.Scalar[pl.INDEX],
     reuse_ready: pl.Scalar[pl.TASK_ID],
-    experts_per_rank: pl.constexpr, slots: pl.constexpr, slot_stride: pl.constexpr,
+    experts_per_rank: pl.constexpr, slot_stride: pl.constexpr,
     payload_rows: pl.constexpr, payload_cols: pl.constexpr, scale_cols: pl.constexpr,
-    workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr, slot_transfer: pl.Tensor,
+    workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr,
 ):
-    """Send prepacked NZ bytes and their FP32 channel scales for each owned slot.
-
-    The flat ND destination has shape [slots * payload_rows, payload_cols].
-    Workers partition physical rows, including a possible remainder. The A3
-    staging limit is 64 KiB per ping/pong tile, within its 184 KiB usable UB.
-    Supply both constexpr tuning arguments at PyPTO inline call sites.
-    """
-    # Resolve the staging extent as a Python integer at the inline call boundary.
-    copied = _push_stripes(payload, scale, slot_table, payload_slots, scale_slots, rank, peer, wave, reuse_ready,
-                           experts_per_rank, slots, slot_stride, payload_rows, payload_cols, scale_cols,
-                           workers_per_slot, chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols, slot_transfer)
+    """Send one cold slot's NZ payload and scales with at most 64 KiB per staging tile."""
+    copied = _push_stripes(
+        payload, scale, slot_table, payload_slots, scale_slots, peer, wave, cold_slot, reuse_ready,
+        experts_per_rank, slot_stride, payload_rows, payload_cols, scale_cols, workers_per_slot,
+        chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols,
+    )
     return copied
 
 
@@ -60,86 +54,72 @@ def push_projection(
 def _push_stripes(
     payload: pl.Tensor, scale: pl.Tensor, slot_table: pl.Tensor,
     payload_slots: pld.DistributedTensor, scale_slots: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INDEX], peer: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX],
+    peer: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX], cold_slot: pl.Scalar[pl.INDEX],
     reuse_ready: pl.Scalar[pl.TASK_ID],
-    experts_per_rank: pl.constexpr, slots: pl.constexpr, slot_stride: pl.constexpr,
+    experts_per_rank: pl.constexpr, slot_stride: pl.constexpr,
     payload_rows: pl.constexpr, payload_cols: pl.constexpr, scale_cols: pl.constexpr,
-    workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr, slot_transfer: pl.Tensor,
+    workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr,
 ):
     pl.static_assert(0 < workers_per_slot <= payload_rows)
-    pl.static_assert(chunk_rows > 0)
+    pl.static_assert(chunk_rows > 0 and payload_rows % chunk_rows == 0)
     flat = pl.reshape(payload, [experts_per_rank * payload_rows * payload_cols])
     raw = pl.tensor.view(flat, [experts_per_rank * payload_rows, payload_cols], layout=pl.ND)
-    stripe = payload_rows // workers_per_slot
-    with pl.spmd(slots * workers_per_slot, name_hint="moonep_put_projection", deps=[reuse_ready]) as copied:
+    total_chunks = payload_rows // chunk_rows
+    base_chunks = total_chunks // workers_per_slot
+    extra_chunks = total_chunks % workers_per_slot
+    with pl.spmd(workers_per_slot, name_hint="moonep_put_projection", deps=[reuse_ready]) as copied:
         worker = pl.tile.get_block_idx()
-        slot = worker // workers_per_slot
-        sub_id = worker % workers_per_slot
-        entry = wave * slot_stride + slot
-        expert = pl.read(slot_table, [peer, entry])
-        transfer = pl.read(slot_transfer, [peer, entry])
-        if transfer != 0 and expert >= 0 and expert // experts_per_rank == rank:
+        if worker < total_chunks:
+            expert = pl.read(slot_table, [peer, wave * slot_stride + cold_slot])
             local = pl.cast(expert % experts_per_rank, pl.INDEX)
-            src_row = local * payload_rows + sub_id * stripe
-            dst_row = slot * payload_rows + sub_id * stripe
-            pld.tensor.put(payload_slots, peer, raw, [dst_row, 0], [src_row, 0], [stripe, payload_cols],
-                           chunk_rows=chunk_rows, chunk_cols=payload_cols, pipeline=True)
-            if sub_id < payload_rows % workers_per_slot:
-                tail = stripe * workers_per_slot + sub_id
-                pld.tensor.put(payload_slots, peer, raw, [slot * payload_rows + tail, 0], [local * payload_rows + tail, 0],
-                               [1, payload_cols], chunk_rows=1, chunk_cols=payload_cols, pipeline=True)
-            if sub_id == 0:
-                pld.tensor.put(scale_slots, peer, scale, [slot, 0], [local, 0], [1, scale_cols],
-                               chunk_rows=1, chunk_cols=scale_cols)
+            first_row = (worker * base_chunks + pl.min(worker, extra_chunks)) * chunk_rows
+            row_count = (base_chunks + pl.cast(worker < extra_chunks, pl.INDEX)) * chunk_rows
+            src_row = local * payload_rows + first_row
+            dst_row = cold_slot * payload_rows + first_row
+            pld.tensor.put(
+                payload_slots, peer, raw, [dst_row, 0], [src_row, 0], [row_count, payload_cols],
+                chunk_rows=chunk_rows, chunk_cols=payload_cols, pipeline=True,
+            )
+            if worker == 0:
+                pld.tensor.put(
+                    scale_slots, peer, scale, [cold_slot, 0], [local, 0], [1, scale_cols],
+                    chunk_rows=1, chunk_cols=scale_cols,
+                )
     return copied
 
 
 @pl.jit.inline(auto_scope=False)
 def stage_slot_projection(
-    slot_src: pld.DistributedTensor, local_dst: pl.Tensor, slot_table: pl.Tensor, slot_transfer: pl.Tensor,
-    rank: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
-    slots: pl.constexpr, slot_stride: pl.constexpr,
+    slot_src: pld.DistributedTensor, local_dst: pl.Tensor,
+    cold_slot: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
     payload_rows: pl.constexpr, payload_cols: pl.constexpr,
-    workers_per_slot: pl.constexpr = 8, chunk_rows: pl.constexpr = 16,
+    stage_workers: pl.constexpr = 8, chunk_rows: pl.constexpr = 16,
 ) -> pl.Scalar[pl.TASK_ID]:
-    """Stage newly transferred slots into persistent per-layer local NZ storage.
-
-    The CHIP binds each communication buffer once. PyPTO disallows NZ distributed
-    views, and binding an overlapping local input alongside the put window fails
-    simpler's submit validation. Hoisting ``local_dst`` across same-layer waves
-    lets resident sticky hits skip both the HCCS push and this local HBM copy.
-    """
+    """Stage one newly received payload into its persistent per-layer local NZ slot."""
     staged = _stage_stripes(
-        slot_src, local_dst, slot_table, slot_transfer, rank, wave, ready, slots, slot_stride, payload_rows, payload_cols,
-        workers_per_slot, chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols,
+        slot_src, local_dst, cold_slot, ready, payload_rows, payload_cols, stage_workers,
+        chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols,
     )
     return staged
 
 
 @pl.jit.inline(auto_scope=False)
 def _stage_stripes(
-    slot_src: pld.DistributedTensor, local_dst: pl.Tensor, slot_table: pl.Tensor, slot_transfer: pl.Tensor,
-    rank: pl.Scalar[pl.INDEX], wave: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
-    slots: pl.constexpr, slot_stride: pl.constexpr,
+    slot_src: pld.DistributedTensor, local_dst: pl.Tensor,
+    cold_slot: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
     payload_rows: pl.constexpr, payload_cols: pl.constexpr,
-    workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr,
+    stage_workers: pl.constexpr, chunk_rows: pl.constexpr,
 ) -> pl.Scalar[pl.TASK_ID]:
-    pl.static_assert(payload_rows % (workers_per_slot * chunk_rows) == 0)
-    stripe = payload_rows // workers_per_slot
-    with pl.spmd(slots * workers_per_slot, name_hint="moonep_stage_slot_nz", deps=[ready]) as staged:
+    pl.static_assert(payload_rows % (stage_workers * chunk_rows) == 0)
+    stripe = payload_rows // stage_workers
+    with pl.spmd(stage_workers, name_hint="moonep_stage_slot_nz", deps=[ready]) as staged:
         worker = pl.tile.get_block_idx()
-        slot = worker // workers_per_slot
-        sub_id = worker % workers_per_slot
-        entry = wave * slot_stride + slot
-        expert = pl.read(slot_table, [rank, entry])
-        transfer = pl.read(slot_transfer, [rank, entry])
-        if transfer != 0 and expert >= 0:
-            src_base = slot * payload_rows + sub_id * stripe
-            dst_base = sub_id * stripe
-            for r0 in pl.pipeline(0, stripe, chunk_rows, stage=2):
-                tile = pl.load(slot_src, [src_base + r0, 0], [chunk_rows, payload_cols])
-                tile3d = pl.tile.reshape(tile, [1, chunk_rows, payload_cols])
-                local_dst = pl.store(tile3d, [slot, dst_base + r0, 0], local_dst)
+        dst_base = worker * stripe
+        src_base = cold_slot * payload_rows + dst_base
+        for r0 in pl.pipeline(0, stripe, chunk_rows, stage=2):
+            tile = pl.load(slot_src, [src_base + r0, 0], [chunk_rows, payload_cols])
+            tile3d = pl.tile.reshape(tile, [1, chunk_rows, payload_cols])
+            local_dst = pl.store(tile3d, [cold_slot, dst_base + r0, 0], local_dst)
     return staged
 
 
@@ -256,17 +236,15 @@ def _make_probe(mode, rows, workers):
         rank: pl.Scalar[pl.INDEX], ticket: pl.Scalar[pl.INT32],
     ):
         table = pl.create_tensor([RANKS, 1], dtype=pl.INT32)
-        transfers = pl.create_tensor([RANKS, 1], dtype=pl.INT32)
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_peer_plan") as plan:
             pl.write(table, [0, 0], pl.const(1, pl.INT32))
             pl.write(table, [1, 0], pl.const(0, pl.INT32))
-            pl.write(transfers, [0, 0], pl.const(1, pl.INT32))
-            pl.write(transfers, [1, 0], pl.const(1, pl.INT32))
         peer = 1 - rank
         wave = pl.const(0, pl.INDEX)
-        c1 = push_projection(w1, s1, table, slot1, scale1, rank, peer, wave, plan, 1, 1, 1, INTER, D, INTER, workers, 64, transfers)
-        c3 = push_projection(w3, s3, table, slot3, scale3, rank, peer, wave, plan, 1, 1, 1, INTER, D, INTER, workers, 64, transfers)
-        c2 = push_projection(w2, s2, table, slot2, scale2, rank, peer, wave, plan, 1, 1, 1, D, INTER, D, workers, 64, transfers)
+        cold_slot = pl.const(0, pl.INDEX)
+        c1 = push_projection(w1, s1, table, slot1, scale1, peer, wave, cold_slot, plan, 1, 1, INTER, D, INTER, workers, 64)
+        c3 = push_projection(w3, s3, table, slot3, scale3, peer, wave, cold_slot, plan, 1, 1, INTER, D, INTER, workers, 64)
+        c2 = push_projection(w2, s2, table, slot2, scale2, peer, wave, cold_slot, plan, 1, 1, D, INTER, D, workers, 64)
         _published = publish_weight_wave(signal13, signal2, rank, peer, ticket, c1, c3, c2)
 
     if full:

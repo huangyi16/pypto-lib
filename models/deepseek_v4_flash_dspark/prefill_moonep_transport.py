@@ -55,7 +55,7 @@ def exchange_ready(
 def dispatch_token_rows(
     x_norm_i8: pl.Tensor, x_norm_scale: pl.Tensor, route_weights: pl.Tensor, locations: pl.Tensor,
     active_tokens: pl.Scalar[pl.INT32], edges: pl.Tensor,
-    x_window: pld.DistributedTensor, scale_window: pld.DistributedTensor, x_signal: pld.DistributedTensor,
+    x_window: pld.DistributedTensor, x_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INDEX], epoch: pl.Scalar[pl.INT32],
     locations_done: pl.Scalar[pl.TASK_ID], edges_done: pl.Scalar[pl.TASK_ID],
     ranks: pl.constexpr, grouped_cap: pl.constexpr, topk: pl.constexpr, hidden: pl.constexpr, scale_pad: pl.constexpr,
@@ -67,6 +67,8 @@ def dispatch_token_rows(
             x_scale = pl.read(x_norm_scale, [token, 0])
             weights = pl.load(route_weights, [token, 0], [1, ((topk + 7) // 8) * 8], valid_shape=[1, topk])
             addresses = pl.load(locations, [token, 0], [1, ((topk + 7) // 8) * 8], valid_shape=[1, topk])
+            payload = pl.tile.create([1, hidden + scale_pad * 4], dtype=pl.INT8)
+            payload = pl.tile.assemble(payload, x, [0, 0])
             aux = pl.tile.full([1, scale_pad], dtype=pl.FP32, value=0.0)
             pl.write(aux, [0, 0], x_scale)
             for k in pl.range(topk):
@@ -74,20 +76,20 @@ def dispatch_token_rows(
                 peer = address // grouped_cap
                 row = address % grouped_cap
                 pl.write(aux, [0, 1], pl.read(weights, [0, k]))
+                aux_bytes = pl.reinterpret_view(aux, pl.INT8, shape=[1, scale_pad * 4])
+                record = pl.tile.assemble(payload, aux_bytes, [0, hidden])
                 if peer == rank:
-                    x_window = pl.store(x, [row, 0], x_window)
-                    scale_window = pl.store(aux, [row, 0], scale_window)
+                    x_window = pl.store(record, [row, 0], x_window)
                 else:
-                    pld.tile.remote_store(x, x_window, peer, [row, 0])
-                    pld.tile.remote_store(aux, scale_window, peer, [row, 0])
+                    pld.tile.remote_store(record, x_window, peer, [row, 0])
     ready = exchange_ready(edges, x_signal, rank, epoch, edges_done, sent, ranks=ranks, reverse=False)
     return ready
 
 
 @pl.jit.inline(auto_scope=False)
 def zero_tail_scales(
-    groups: pl.Tensor, scale_window: pld.DistributedTensor, ready: pl.Scalar[pl.TASK_ID],
-    width: pl.constexpr, scale_pad: pl.constexpr,
+    groups: pl.Tensor, x_window: pld.DistributedTensor, ready: pl.Scalar[pl.TASK_ID],
+    width: pl.constexpr, hidden: pl.constexpr, aux_bytes: pl.constexpr,
 ):
     with pl.spmd(width, name_hint="moonep_zero_tail_scales", deps=[ready]) as cleared:
         expert = pl.tile.get_block_idx()
@@ -95,9 +97,10 @@ def zero_tail_scales(
         if count > 0:
             base = pl.cast(pl.read(groups, [expert, 0]), pl.INDEX)
             end = ((count + ROW_ALIGNMENT - 1) // ROW_ALIGNMENT) * ROW_ALIGNMENT
-            zero = pl.tile.full([1, scale_pad], dtype=pl.FP32, value=0.0)
+            zero_words = pl.tile.full([1, aux_bytes // 4], dtype=pl.INT32, value=0)
+            zero_aux = pl.reinterpret_view(zero_words, pl.INT8, shape=[1, aux_bytes])
             for offset in pl.range(count, end):
-                scale_window = pl.store(zero, [base + offset, 0], scale_window)
+                x_window = pl.store(zero_aux, [base + offset, hidden], x_window)
     return cleared
 
 
@@ -158,6 +161,8 @@ TEST_CAPACITY = 8
 TEST_TOPK = 6
 TEST_HIDDEN = 4096
 TEST_SCALE_PAD = 16
+TEST_AUX_BYTES = TEST_SCALE_PAD * 4
+TEST_PACKED_WIDTH = TEST_HIDDEN + TEST_AUX_BYTES
 TEST_GROUPS = 3
 TEST_GROUPED_CAP = 64
 TEST_FLAGS = 128
@@ -176,8 +181,7 @@ def _transport_chip(
     received_x: pl.Out[pl.Tensor[[TEST_GROUPED_CAP, TEST_HIDDEN], pl.INT8]],
     received_aux: pl.Out[pl.Tensor[[TEST_GROUPED_CAP, TEST_SCALE_PAD], pl.FP32]],
     combined: pl.Out[pl.Tensor[[TEST_CAPACITY, TEST_HIDDEN], pl.BF16]],
-    x_window: pld.DistributedTensor[[TEST_GROUPED_CAP, TEST_HIDDEN], pl.INT8],
-    scale_window: pld.DistributedTensor[[TEST_GROUPED_CAP, TEST_SCALE_PAD], pl.FP32],
+    x_window: pld.DistributedTensor[[TEST_GROUPED_CAP, TEST_PACKED_WIDTH], pl.INT8],
     y_window: pld.DistributedTensor[[TEST_GROUPED_CAP, TEST_HIDDEN], pl.BF16],
     x_signal: pld.DistributedTensor[[TEST_RANKS, TEST_FLAGS], pl.INT32],
     y_signal: pld.DistributedTensor[[TEST_RANKS, TEST_FLAGS], pl.INT32],
@@ -188,7 +192,7 @@ def _transport_chip(
     active = pl.cast(5 - 2 * rank, pl.INT32)
     start = pl.system.task_dummy(deps=[])
     dispatched = dispatch_token_rows(
-        x, scales, weights, locations, active, edges, x_window, scale_window, x_signal, rank, epoch, start, start,
+        x, scales, weights, locations, active, edges, x_window, x_signal, rank, epoch, start, start,
         ranks=TEST_RANKS, grouped_cap=TEST_GROUPED_CAP, topk=TEST_TOPK, hidden=TEST_HIDDEN, scale_pad=TEST_SCALE_PAD,
     )
     # Poison just the padding, then check every store of the production tail kernel.
@@ -197,10 +201,11 @@ def _transport_chip(
         base = pl.cast(pl.read(groups, [group, 0]), pl.INDEX)
         rows = pl.cast(pl.read(groups, [group, 1]), pl.INDEX)
         end = ((rows + 15) // 16) * 16
-        sentinel = pl.tile.full([1, TEST_SCALE_PAD], dtype=pl.FP32, value=-777.0)
+        poison_words = pl.tile.full([1, TEST_SCALE_PAD], dtype=pl.INT32, value=0x55555555)
+        sentinel = pl.reinterpret_view(poison_words, pl.INT8, shape=[1, TEST_AUX_BYTES])
         for offset in pl.range(rows, end):
-            scale_window = pl.store(sentinel, [base + offset, 0], scale_window)
-    cleared = zero_tail_scales(groups, scale_window, poisoned, width=TEST_GROUPS, scale_pad=TEST_SCALE_PAD)
+            x_window = pl.store(sentinel, [base + offset, TEST_HIDDEN], x_window)
+    cleared = zero_tail_scales(groups, x_window, poisoned, TEST_GROUPS, TEST_HIDDEN, TEST_AUX_BYTES)
     with pl.spmd(TEST_GROUPED_CAP, name_hint="test_audit_windows", deps=[cleared]) as y_written:
         row = pl.tile.get_block_idx()
         valid = pl.const(0, pl.INT32)
@@ -218,7 +223,8 @@ def _transport_chip(
             zero_words = pl.tile.full([1, TEST_HIDDEN // 4], dtype=pl.INT32, value=0)
             activation = pl.reinterpret_view(zero_words, pl.INT8, shape=[1, TEST_HIDDEN])
         if allocated > 0:
-            aux = pl.load(scale_window, [row, 0], [1, TEST_SCALE_PAD])
+            aux_bytes = pl.load(x_window, [row, TEST_HIDDEN], [1, TEST_AUX_BYTES])
+            aux = pl.reinterpret_view(aux_bytes, pl.FP32, shape=[1, TEST_SCALE_PAD])
         else:
             aux = pl.tile.full([1, TEST_SCALE_PAD], dtype=pl.FP32, value=0.0)
         received_x = pl.store(activation, [row, 0], received_x)
@@ -248,22 +254,20 @@ def _transport_test(
     received_aux: pl.Out[pl.Tensor[[TEST_RANKS, TEST_GROUPED_CAP, TEST_SCALE_PAD], pl.FP32]],
     combined: pl.Out[pl.Tensor[[TEST_RANKS, TEST_CAPACITY, TEST_HIDDEN], pl.BF16]],
 ):
-    x_buf = pld.alloc_window_buffer([TEST_GROUPED_CAP, TEST_HIDDEN], dtype=pl.INT8)
-    scale_buf = pld.alloc_window_buffer([TEST_GROUPED_CAP, TEST_SCALE_PAD], dtype=pl.FP32)
+    x_buf = pld.alloc_window_buffer([TEST_GROUPED_CAP, TEST_PACKED_WIDTH], dtype=pl.INT8)
     y_buf = pld.alloc_window_buffer([TEST_GROUPED_CAP, TEST_HIDDEN], dtype=pl.BF16)
     x_flags = pld.alloc_window_buffer([TEST_RANKS, TEST_FLAGS], dtype=pl.INT32)
     y_flags = pld.alloc_window_buffer([TEST_RANKS, TEST_FLAGS], dtype=pl.INT32)
     retired_flags = pld.alloc_window_buffer([TEST_RANKS, TEST_FLAGS], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        x_window = pld.window(x_buf, [TEST_GROUPED_CAP, TEST_HIDDEN], dtype=pl.INT8)
-        scale_window = pld.window(scale_buf, [TEST_GROUPED_CAP, TEST_SCALE_PAD], dtype=pl.FP32)
+        x_window = pld.window(x_buf, [TEST_GROUPED_CAP, TEST_PACKED_WIDTH], dtype=pl.INT8)
         y_window = pld.window(y_buf, [TEST_GROUPED_CAP, TEST_HIDDEN], dtype=pl.BF16)
         x_signal = pld.window(x_flags, [TEST_RANKS, TEST_FLAGS], dtype=pl.INT32)
         y_signal = pld.window(y_flags, [TEST_RANKS, TEST_FLAGS], dtype=pl.INT32)
         retired_signal = pld.window(retired_flags, [TEST_RANKS, TEST_FLAGS], dtype=pl.INT32)
         _transport_chip(
             x[rank], scales[rank], weights[rank], shared[rank], locations[rank], edges, groups[rank], y_seed[rank],
-            received_x[rank], received_aux[rank], combined[rank], x_window, scale_window, y_window,
+            received_x[rank], received_aux[rank], combined[rank], x_window, y_window,
             x_signal, y_signal, retired_signal, rank, device=rank,
         )
     return combined
@@ -278,6 +282,9 @@ def _specs():
     x = torch.randint(-128, 128, (*shape, TEST_HIDDEN), dtype=torch.int8, generator=rng)
     scales = torch.rand((*shape, 1), generator=rng)
     weights = torch.rand((*shape, TEST_TOPK), generator=rng)
+    # Distinct FP32 bit patterns travel on both local and peer routes.
+    scales.view(torch.int32)[0, 0, 0] = 0x00800001
+    weights.view(torch.int32)[0, 0, :3] = torch.tensor([-0x80000000, 0x3F7FFFFF, 0x00010203])
     shared = torch.randn((*shape, TEST_HIDDEN), generator=rng).bfloat16()
     locations = torch.full((*shape, TEST_TOPK), -1, dtype=torch.int32)
     edges = torch.zeros(TEST_RANKS, 8, dtype=torch.int32)
@@ -325,6 +332,12 @@ def _golden(tensors):
     tensors["combined"].copy_(total.to(torch.bfloat16))
 
 
+def _compare_aux_bits(actual, expected, **_kwargs):
+    import torch
+
+    return torch.equal(actual.view(torch.int32), expected.view(torch.int32)), "dispatched FP32 bit patterns differ"
+
+
 if __name__ == "__main__":
     import argparse
     from golden import run
@@ -341,7 +354,7 @@ if __name__ == "__main__":
         parser.error("supply two distinct nonnegative device IDs")
     result = run(
         fn=_transport_test, specs=_specs(), golden_fn=_golden, atol=0, rtol=0,
-        compile_only=args.compile_only,
+        compare_fn={"received_aux": _compare_aux_bits}, compile_only=args.compile_only,
         config=dict(backend_type=args.platform, execution_mode=args.sim,
                     distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0)),
     )
