@@ -199,9 +199,10 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False):
         groups_ready: pl.Scalar[pl.TASK_ID], dispatched: pl.Scalar[pl.TASK_ID], previous: pl.Scalar[pl.TASK_ID],
         w13_available: pl.Scalar[pl.TASK_ID], w2_available: pl.Scalar[pl.TASK_ID],
     ) -> pl.Scalar[pl.TASK_ID]:
-        rows_ready = pl.system.task_dummy(deps=[groups_ready, dispatched, previous])
-        tails_ready = zero_tail_scales(groups, scale_window, rows_ready, width, SCALE_PAD)
-        input_ready = pl.system.task_dummy(deps=[tails_ready, w13_available])
+        # Clear padding while dispatch fills live rows of the same groups.
+        tail_start = pl.system.task_dummy(deps=[groups_ready, previous])
+        tails_ready = zero_tail_scales(groups, scale_window, tail_start, width, SCALE_PAD)
+        input_ready = pl.system.task_dummy(deps=[tails_ready, dispatched, w13_available])
         expert_done = pl.array.create(width, pl.TASK_ID)
         for expert in pl.parallel(width):
             flat_base = pl.cast(pl.read(groups, [expert, 0]), pl.INDEX)
@@ -512,19 +513,19 @@ def make_moonep_prefill_tile(
         push_done = pl.array.create(1, pl.TASK_ID)
         push_done[0] = slot_ready
         home_done = pl.array.create(1, pl.TASK_ID)
-        home_done[0] = dispatched
+        home_done[0] = home_ready
         slot_done = pl.array.create(1, pl.TASK_ID)
-        slot_done[0] = dispatched
+        slot_done[0] = reuse_ready
         reuse = pl.array.create(1, pl.TASK_ID)
         reuse[0] = slot_ready
         # The first iteration also runs Home when there are no Slot waves.
         for wave in pl.range(pl.max(1, wave_limit)):
             with pl.scope():
                 ticket = (epoch - 1) * weight_waves + pl.cast(wave, pl.INT32) + 1
-                reuse_ready = reuse[0]
+                wave_reuse = reuse[0]
                 weight_tids = pl.array.create(2, pl.TASK_ID)
-                weight_tids[0] = reuse_ready
-                weight_tids[1] = reuse_ready
+                weight_tids[0] = wave_reuse
+                weight_tids[1] = wave_reuse
                 if wave < wave_limit:
                     for peer in pl.range(ranks):
                         donor = pl.read(slot_schedule, [peer, wave, 0])
@@ -532,12 +533,12 @@ def make_moonep_prefill_tile(
                         if donor == rank and needs_push != 0:
                             sent1 = push_projection(
                                 routed_w1, routed_w1_scale, slot_table, slot_w1, slot_s1, rank, peer, wave,
-                                reuse_ready, experts_per_rank, slots, slot_width, MOE_INTER, D, MOE_INTER,
+                                wave_reuse, experts_per_rank, slots, slot_width, MOE_INTER, D, MOE_INTER,
                                 workers_per_slot, 64, slot_transfer,
                             )
                             sent3 = push_projection(
                                 routed_w3, routed_w3_scale, slot_table, slot_w3, slot_s3, rank, peer, wave,
-                                reuse_ready, experts_per_rank, slots, slot_width, MOE_INTER, D, MOE_INTER,
+                                wave_reuse, experts_per_rank, slots, slot_width, MOE_INTER, D, MOE_INTER,
                                 workers_per_slot, 64, slot_transfer,
                             )
                             w13_pushed = pl.system.task_dummy(deps=[sent1, sent3])
@@ -555,8 +556,8 @@ def make_moonep_prefill_tile(
 
                     my_donor = pl.cast(pl.read(slot_schedule, [rank, wave, 0]), pl.INDEX)
                     if pl.read(slot_schedule, [rank, wave, 1]) != 0:
-                        arrived13 = wait_weight_wave(w13_signal, my_donor, ticket, reuse_ready)
-                        arrived2 = wait_weight_wave(w2_signal, my_donor, ticket, reuse_ready)
+                        arrived13 = wait_weight_wave(w13_signal, my_donor, ticket, wave_reuse)
+                        arrived2 = wait_weight_wave(w2_signal, my_donor, ticket, wave_reuse)
                         weight_tids[0] = arrived13
                         weight_tids[1] = arrived2
 
@@ -564,7 +565,7 @@ def make_moonep_prefill_tile(
                     home_written = home_bank(
                         x_window, scale_window, home_groups, y_window, routed_w1, routed_w1_scale,
                         routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-                        home_ready, dispatched, dispatched, home_ready, home_ready,
+                        home_ready, dispatched, reuse_ready, home_ready, home_ready,
                     )
                     home_done[0] = home_written
 
@@ -586,7 +587,7 @@ def make_moonep_prefill_tile(
                     if wave + 1 < wave_limit:
                         local_read = slot_done[0]
                         local_sent = push_done[0]
-                        local_done = pl.system.task_dummy(deps=[local_read, local_sent, reuse_ready])
+                        local_done = pl.system.task_dummy(deps=[local_read, local_sent, wave_reuse])
                         reusable = retire_transport(retired_signal, rank, ticket, local_done, ranks)
                         reuse[0] = reusable
 
@@ -596,7 +597,7 @@ def make_moonep_prefill_tile(
         y_ready = exchange_ready(edges, y_signal, rank, epoch, edges_ready, all_y_written, ranks, True)
         ffn_out, combined_done = combine_routed_rows(
             locations, active_tokens, shared_out, ffn_out, y_window, rank, y_ready, locations_ready, shared_ready,
-            capacity, grouped_cap, TOPK, D, 2048,
+            capacity, grouped_cap, TOPK, D, 4096,
         )
         all_published = push_done[0]
         last_reuse = reuse[0]

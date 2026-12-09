@@ -66,10 +66,11 @@ def dispatch_token_rows(
             x = pl.load(x_norm_i8, [token, 0], [1, hidden])
             x_scale = pl.read(x_norm_scale, [token, 0])
             weights = pl.load(route_weights, [token, 0], [1, ((topk + 7) // 8) * 8], valid_shape=[1, topk])
+            addresses = pl.load(locations, [token, 0], [1, ((topk + 7) // 8) * 8], valid_shape=[1, topk])
             aux = pl.tile.full([1, scale_pad], dtype=pl.FP32, value=0.0)
             pl.write(aux, [0, 0], x_scale)
             for k in pl.range(topk):
-                address = pl.cast(pl.read(locations, [token, k]), pl.INDEX)
+                address = pl.cast(pl.read(addresses, [0, k]), pl.INDEX)
                 peer = address // grouped_cap
                 row = address % grouped_cap
                 pl.write(aux, [0, 1], pl.read(weights, [0, k]))
@@ -106,29 +107,32 @@ def combine_routed_rows(
     y_window: pld.DistributedTensor, rank: pl.Scalar[pl.INDEX],
     y_ready: pl.Scalar[pl.TASK_ID], locations_done: pl.Scalar[pl.TASK_ID], shared_ready: pl.Scalar[pl.TASK_ID],
     capacity: pl.constexpr, grouped_cap: pl.constexpr, topk: pl.constexpr,
-    hidden: pl.constexpr, column_tile: pl.constexpr = 2048,
+    hidden: pl.constexpr, column_tile: pl.constexpr = 4096,
 ):
+    pl.static_assert(column_tile > 0 and hidden % column_tile == 0)
     with pl.spmd(ROW_WORKERS, name_hint="moonep_combine_rows", deps=[y_ready, locations_done, shared_ready]) as combined:
         worker = pl.tile.get_block_idx()
-        for work in pl.range(worker, capacity * (hidden // column_tile), ROW_WORKERS):
-            token = work // (hidden // column_tile)
-            col = work % (hidden // column_tile) * column_tile
-            shared = pl.load(shared_out, [token, col], [1, column_tile])
+        for token in pl.range(worker, capacity, ROW_WORKERS):
             if token < pl.cast(active_tokens, pl.INDEX):
-                total = pl.cast(shared, pl.FP32)
-                for k in pl.range(topk):
-                    address = pl.cast(pl.read(locations, [token, k]), pl.INDEX)
-                    peer = address // grouped_cap
-                    row = address % grouped_cap
-                    if peer == rank:
-                        value = pl.load(y_window, [row, col], [1, column_tile])
-                    else:
-                        value = pld.tile.remote_load(y_window, peer, [row, col], [1, column_tile])
-                    total = pl.add(total, pl.cast(value, pl.FP32))
-                result = pl.cast(total, pl.BF16, mode="rint")
+                addresses = pl.load(locations, [token, 0], [1, ((topk + 7) // 8) * 8], valid_shape=[1, topk])
+                for col in pl.range(0, hidden, column_tile):
+                    shared = pl.load(shared_out, [token, col], [1, column_tile])
+                    total = pl.cast(shared, pl.FP32)
+                    for k in pl.range(topk):
+                        address = pl.cast(pl.read(addresses, [0, k]), pl.INDEX)
+                        peer = address // grouped_cap
+                        row = address % grouped_cap
+                        if peer == rank:
+                            value = pl.load(y_window, [row, col], [1, column_tile])
+                        else:
+                            value = pld.tile.remote_load(y_window, peer, [row, col], [1, column_tile])
+                        total = pl.add(total, pl.cast(value, pl.FP32))
+                    result = pl.cast(total, pl.BF16, mode="rint")
+                    ffn_out = pl.store(result, [token, col], ffn_out)
             else:
-                result = shared
-            ffn_out = pl.store(result, [token, col], ffn_out)
+                for col in pl.range(0, hidden, column_tile):
+                    shared = pl.load(shared_out, [token, col], [1, column_tile])
+                    ffn_out = pl.store(shared, [token, col], ffn_out)
     return ffn_out, combined
 
 
@@ -224,7 +228,7 @@ def _transport_chip(
     ready = exchange_ready(edges, y_signal, rank, epoch, start, y_written, ranks=TEST_RANKS, reverse=True)
     combined, done = combine_routed_rows(
         locations, active, shared, combined, y_window, rank, ready, start, start,
-        capacity=TEST_CAPACITY, grouped_cap=TEST_GROUPED_CAP, topk=TEST_TOPK, hidden=TEST_HIDDEN, column_tile=2048,
+        capacity=TEST_CAPACITY, grouped_cap=TEST_GROUPED_CAP, topk=TEST_TOPK, hidden=TEST_HIDDEN, column_tile=4096,
     )
     retire_transport(retired_signal, rank, epoch, done, ranks=TEST_RANKS)
     return combined

@@ -73,16 +73,19 @@ def exchange_route_histogram(
             prefix_block_count = pl.load(local_hist, [prefix_block, prefix_start], [1, EXPERT_TILE])
             prefix_running = pl.add(prefix_running, prefix_block_count)
 
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_hist_publish", deps=[histogram_done]) as published:
-        publish_total = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
-        for publish_block in pl.range(blocks):
-            publish_full_block_count = pl.load(local_hist, [publish_block, 0], [1, expert_width])
-            publish_total = pl.add(publish_total, publish_full_block_count)
-        hist = pl.store(publish_total, [rank, 0], hist)
-        for publish_peer in pl.range(ranks):
-            if publish_peer != rank:
-                pld.tile.remote_store(publish_total, hist, publish_peer, [rank, 0])
-                pld.system.notify(hist_ready, publish_peer, [rank, 0], epoch, op=pld.NotifyOp.Set)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_hist_reduce", deps=[histogram_done]) as reduced:
+        total = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
+        for block in pl.range(blocks):
+            block_count = pl.load(local_hist, [block, 0], [1, expert_width])
+            total = pl.add(total, block_count)
+        hist = pl.store(total, [rank, 0], hist)
+
+    with pl.spmd(ranks, name_hint="moonep_hist_publish", deps=[reduced]) as published:
+        peer = pl.tile.get_block_idx()
+        if peer != rank:
+            payload = pl.load(hist, [rank, 0], [1, expert_width])
+            pld.tile.remote_store(payload, hist, peer, [rank, 0])
+            pld.system.notify(hist_ready, peer, [rank, 0], epoch, op=pld.NotifyOp.Set)
 
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_hist_wait",
                deps=[published], allow_early_resolve=False) as received:
@@ -155,7 +158,8 @@ def moonep_plan_borrow(
 
         flags = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
         slot_stride = (slots + INDEX_WIDTH - 1) // INDEX_WIDTH * INDEX_WIDTH
-        cache = pl.tile.full([ranks, (slots + INDEX_WIDTH - 1) // INDEX_WIDTH * INDEX_WIDTH], dtype=pl.INT32, value=-1)
+        # Physical residents followed by distinct cold experts already charged to each receiver.
+        cache = pl.tile.full([ranks, (slots + weight_waves + INDEX_WIDTH - 1) // INDEX_WIDTH * INDEX_WIDTH], dtype=pl.INT32, value=-1)
         hit_gain = pl.min(min_copy_rows, pl.const(128, pl.INT32))
         hit_min = pl.max(one, hit_gain)
         has_hit = pl.const(0, pl.INT32)
@@ -175,7 +179,7 @@ def moonep_plan_borrow(
             fanout = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
             # A donor may serve a resident receiver without sending any weights.
             sending = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
-            cold_peer = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
+            cold_per_peer = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
             incoming = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=-1)
             used = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
             foreign_rows = pl.tile.full([ranks, owner_width], dtype=pl.INT32, value=0)
@@ -208,65 +212,89 @@ def moonep_plan_borrow(
                         new_count = pl.const(0, pl.INT32)
                         sent_count = pl.read(fanout, [0, donor])
                         resident_peer = pl.const(-1, pl.INDEX)
+                        resident_expert = pl.const(-1, pl.INDEX)
                         resident_peak = peak
                         resident_rows = pl.const(0, pl.INT32)
                         resident_affinity = pl.const(-1, pl.INT32)
+                        # Receiver entries hold a reusable expert, -1 for a cold fill, or -2 for ineligible.
+                        hit_experts = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=-2)
+                        res_low = pl.cast((hit_min + 15) // 16 * 16, pl.INT32)
+                        for r in pl.range(ranks):
+                            sender = pl.read(incoming, [0, r])
+                            start = pl.read(finish, [0, r])
+                            eligible = r != donor and start < peak and pl.read(sending, [0, r]) == 0
+                            if eligible and (sender < 0 or sender == donor):
+                                # Wave zero holds up to slots groups. Each later wave adds one cold group.
+                                free_group = pl.read(used, [0, r]) < slots + weight_waves - 1
+                                paid = pl.read(cold_per_peer, [0, r])
+                                hit_expert = pl.const(-1, pl.INDEX)
+                                hit_affinity = pl.const(-1, pl.INT32)
+                                res_room = grouped_cap - pl.read(padded, [0, r])
+                                res_target = (peak - start) // pl.const(2, pl.INT32)
+                                res_rounded = pl.cast((res_target + 8) // 16 * 16, pl.INT32)
+                                for slot in pl.range(slots + pl.cast(paid, pl.INDEX)):
+                                    cached_id = pl.cast(pl.read(cache, [r, slot]), pl.INDEX)
+                                    if cached_id >= 0 and cached_id // experts_per_rank == donor:
+                                        res_avail = pl.read(remaining, [0, cached_id])
+                                        assigned = pl.read(foreign_rows, [r, cached_id % experts_per_rank])
+                                        if res_avail >= hit_min and (free_group or assigned > 0):
+                                            affinity = pl.read(counts, [r, cached_id])
+                                            if affinity > hit_affinity:
+                                                hit_expert = cached_id
+                                                hit_affinity = affinity
+                                            res_high = pl.cast(pl.min(res_avail, res_room) // 16 * 16, pl.INT32)
+                                            res_moved = zero
+                                            res_cost = peak
+                                            if res_high >= res_low:
+                                                res_moved = pl.min(res_high, pl.max(res_low, res_rounded))
+                                                res_cost = pl.max(peak - res_moved, start + res_moved)
+                                            if res_avail <= res_room and res_avail <= res_target + 128:
+                                                whole_cost = pl.max(peak - res_avail, start + res_avail)
+                                                if whole_cost <= res_cost:
+                                                    res_moved = res_avail
+                                                    res_cost = whole_cost
+                                            better_tie = res_cost == resident_peak and affinity > resident_affinity
+                                            if res_cost < peak and (res_cost < resident_peak or better_tie):
+                                                resident_peer = r
+                                                resident_expert = cached_id
+                                                resident_peak = res_cost
+                                                resident_rows = res_moved
+                                                resident_affinity = affinity
+                                if hit_expert >= 0 or (cold_ok and free_group and paid < weight_waves):
+                                    pl.write(hit_experts, [0, r], pl.cast(hit_expert, pl.INT32))
+
                         for pick in pl.range(2):
                             best_rank = pl.const(-1, pl.INDEX)
                             best_start = peak
                             best_affinity = pl.const(-1, pl.INT32)
                             best_hit = pl.const(0, pl.INT32)
                             if pick == 0 or receivers == 1:
+                                first_peer = pl.read(peers, [0, 0])
+                                cold_budget = sent_count + new_count < max_donor_fanout
                                 for r in pl.range(ranks):
-                                    sender = pl.read(incoming, [0, r])
-                                    if r != donor and pl.read(sending, [0, r]) == 0 and (sender < 0 or sender == donor):
-                                        if pl.read(used, [0, r]) < slots * weight_waves and r != pl.read(peers, [0, 0]):
-                                            hit = pl.const(0, pl.INT32)
-                                            for slot in pl.range(slots):
-                                                if pl.read(cache, [r, slot]) == hot:
-                                                    hit = one
-                                            paid = pl.read(cold_peer, [0, r])
-                                            cold_budget = paid != 0 or sent_count + new_count < max_donor_fanout
-                                            if hit != 0 or (cold_ok and cold_budget):
-                                                start = pl.read(finish, [0, r])
-                                                if hit == 0 and paid == 0:
-                                                    start = pl.max(start, arrival * (sent_count + new_count + one))
-                                                affinity = pl.read(counts, [r, hot])
-                                                # Score a resident-only move even if a cold peer can start earlier.
-                                                if pick == 0 and hit != 0 and start < peak:
-                                                    res_avail = pl.read(remaining, [0, hot])
-                                                    res_room = grouped_cap - pl.read(padded, [0, r])
-                                                    res_target = (peak - start) // pl.const(2, pl.INT32)
-                                                    res_low = pl.cast((hit_min + 15) // 16 * 16, pl.INT32)
-                                                    res_high = pl.cast(pl.min(res_avail, res_room) // 16 * 16, pl.INT32)
-                                                    res_moved = zero
-                                                    res_cost = peak
-                                                    if res_high >= res_low:
-                                                        res_rounded = pl.cast((res_target + 8) // 16 * 16, pl.INT32)
-                                                        res_moved = pl.min(res_high, pl.max(res_low, res_rounded))
-                                                        res_cost = pl.max(peak - res_moved, start + res_moved)
-                                                    if hit_min <= res_avail and res_avail <= res_room and res_avail <= res_target + 128:
-                                                        res_whole_cost = pl.max(peak - res_avail, start + res_avail)
-                                                        if res_whole_cost <= res_cost:
-                                                            res_moved = res_avail
-                                                            res_cost = res_whole_cost
-                                                    if res_cost < peak and (res_cost < resident_peak or (res_cost == resident_peak and affinity > resident_affinity)):
-                                                        resident_peer = r
-                                                        resident_peak = res_cost
-                                                        resident_rows = res_moved
-                                                        resident_affinity = affinity
-                                                tie = hit > best_hit or (hit == best_hit and affinity > best_affinity)
-                                                if start < peak and (start < best_start or (start == best_start and tie)):
-                                                    best_rank = r
-                                                    best_start = start
-                                                    best_affinity = affinity
-                                                    best_hit = hit
+                                    reuse_id = pl.cast(pl.read(hit_experts, [0, r]), pl.INDEX)
+                                    if r != first_peer and (reuse_id >= 0 or (reuse_id == -1 and cold_budget)):
+                                        start = pl.read(finish, [0, r])
+                                        hit = zero
+                                        affinity_expert = hot
+                                        if reuse_id >= 0:
+                                            hit = one
+                                            affinity_expert = reuse_id
+                                        else:
+                                            start = pl.max(start, arrival * (sent_count + new_count + one))
+                                        affinity = pl.read(counts, [r, affinity_expert])
+                                        tie = hit > best_hit or (hit == best_hit and affinity > best_affinity)
+                                        if start < peak and (start < best_start or (start == best_start and tie)):
+                                            best_rank = r
+                                            best_start = start
+                                            best_affinity = affinity
+                                            best_hit = hit
                             if best_rank >= 0:
                                 pl.write(peers, [0, pick], pl.cast(best_rank, pl.INT32))
                                 pl.write(starts, [0, pick], best_start)
                                 pl.write(hits, [0, pick], best_hit)
                                 receivers = receivers + pl.const(1, pl.INDEX)
-                                if best_hit == 0 and pl.read(cold_peer, [0, best_rank]) == 0:
+                                if best_hit == 0:
                                     new_count = new_count + one
 
                         best_peak = peak
@@ -290,8 +318,11 @@ def moonep_plan_borrow(
                                     divisor = pl.const(3, pl.INT32)
                                 hit = pl.read(hits, [0, leg])
                                 threshold = min_move
+                                entries = pl.const(experts_per_rank, pl.INDEX)
                                 if hit != 0:
                                     threshold = hit_min
+                                    entries = slots + pl.cast(pl.read(cold_per_peer, [0, dst]), pl.INDEX)
+                                free_group = pl.read(used, [0, dst]) < slots + weight_waves - 1
                                 target = numerator // divisor
                                 room = grouped_cap - pl.read(padded, [0, dst])
                                 best_size = pl.const(0, pl.INT32)
@@ -299,24 +330,28 @@ def moonep_plan_borrow(
                                 best_gap = pl.const(2147483647, pl.INT32)
                                 expert = pl.const(0, pl.INDEX)
                                 moved = pl.const(0, pl.INT32)
-                                for e in pl.range(experts_per_rank):
-                                    candidate = donor * experts_per_rank + e
-                                    avail = pl.read(remaining, [0, candidate])
-                                    # The second leg sees the first leg's reservation on this expert.
-                                    if leg == 1 and candidate == pl.read(choices, [proposal, 0]):
-                                        avail = avail - staged
-                                    if hit != 0 and candidate != hot:
-                                        avail = zero
-                                    if avail > best_size:
-                                        biggest = candidate
-                                        best_size = avail
-                                    if avail >= threshold and avail <= room and avail <= target + 128:
-                                        delta = avail * divisor - numerator
-                                        gap = pl.max(delta, -delta)
-                                        if gap < best_gap:
-                                            best_gap = gap
-                                            expert = candidate
-                                            moved = avail
+                                for entry in pl.range(entries):
+                                    candidate = donor * experts_per_rank + entry
+                                    if hit != 0:
+                                        candidate = pl.cast(pl.read(cache, [dst, entry]), pl.INDEX)
+                                    if candidate >= 0 and candidate // experts_per_rank == donor:
+                                        avail = pl.read(remaining, [0, candidate])
+                                        assigned = pl.read(foreign_rows, [dst, candidate % experts_per_rank])
+                                        if not free_group and assigned == 0:
+                                            avail = zero
+                                        # The second leg sees the first leg's reservation on this expert.
+                                        if leg == 1 and candidate == pl.read(choices, [proposal, 0]):
+                                            avail = avail - staged
+                                        if avail > best_size or (avail == best_size and candidate < biggest):
+                                            biggest = candidate
+                                            best_size = avail
+                                        if avail >= threshold and avail <= room and avail <= target + 128:
+                                            delta = avail * divisor - numerator
+                                            gap = pl.max(delta, -delta)
+                                            if gap < best_gap or (gap == best_gap and candidate < expert):
+                                                best_gap = gap
+                                                expert = candidate
+                                                moved = avail
                                 max_split = pl.cast(pl.min(room, best_size) // 16 * 16, pl.INT32)
                                 min_split = pl.cast((threshold + 15) // 16 * 16, pl.INT32)
                                 if max_split >= min_split:
@@ -342,7 +377,7 @@ def moonep_plan_borrow(
                             best_legs = pl.const(1, pl.INDEX)
                             pl.write(peers, [0, 0], pl.cast(resident_peer, pl.INT32))
                             pl.write(starts, [0, 0], pl.read(finish, [0, resident_peer]))
-                            pl.write(choices, [0, 0], pl.cast(hot, pl.INT32))
+                            pl.write(choices, [0, 0], pl.cast(resident_expert, pl.INT32))
                             pl.write(amounts, [0, 0], resident_rows)
                         if best_legs > 0:
                             for leg in pl.range(best_legs):
@@ -359,9 +394,11 @@ def moonep_plan_borrow(
                                 for slot in pl.range(slots):
                                     if pl.read(cache, [dst, slot]) == expert:
                                         needs_copy = zero
-                                if needs_copy != 0 and pl.read(cold_peer, [0, dst]) == 0:
+                                if old == 0 and needs_copy != 0:
+                                    paid = pl.read(cold_per_peer, [0, dst])
+                                    pl.write(cache, [dst, slots + pl.cast(paid, pl.INDEX)], pl.cast(expert, pl.INT32))
+                                    pl.write(cold_per_peer, [0, dst], paid + one)
                                     cold_count = cold_count + one
-                                    pl.write(cold_peer, [0, dst], one)
                                     pl.write(fanout, [0, donor], pl.read(fanout, [0, donor]) + one)
                                 pl.write(foreign_rows, [dst, local], old + moved)
                                 avail = pl.read(remaining, [0, expert])
@@ -411,6 +448,7 @@ def moonep_plan_borrow(
                 for dst in pl.range(ranks):
                     slot_owner = pl.cast(pl.read(incoming, [0, dst]), pl.INDEX)
                     # Reserve every accepted hit in its physical slot before placing cold groups.
+                    reserved = pl.const(0, pl.INDEX)
                     for local in pl.range(experts_per_rank):
                         expert = dst * experts_per_rank + local
                         pl.write(assignments, [dst * ranks + dst, local], pl.read(remaining, [0, expert]))
@@ -418,25 +456,37 @@ def moonep_plan_borrow(
                         if rows > 0:
                             pl.write(assignments, [slot_owner * ranks + dst, local], rows)
                             borrowed = pl.cast(slot_owner * experts_per_rank + local, pl.INT32)
+                            found = pl.const(0, pl.INT32)
                             for slot in pl.range(slots):
-                                if pl.read(cache, [dst, slot]) == borrowed:
+                                if found == 0 and pl.read(cache, [dst, slot]) == borrowed:
                                     pl.write(table, [dst, slot], borrowed)
-                    cursor = pl.const(0, pl.INDEX)
+                                    reserved = reserved + pl.const(1, pl.INDEX)
+                                    found = one
+                    cold_wave = pl.const(0, pl.INDEX)
+                    if reserved == slots:
+                        cold_wave = pl.const(1, pl.INDEX)
                     for local in pl.range(experts_per_rank):
                         if pl.read(foreign_rows, [dst, local]) > 0:
                             borrowed = pl.cast(slot_owner * experts_per_rank + local, pl.INT32)
                             match = pl.const(0, pl.INT32)
                             for slot in pl.range(slots):
-                                if pl.read(cache, [dst, slot]) == borrowed:
+                                if pl.read(table, [dst, slot]) == borrowed:
                                     match = one
                             if match == 0:
-                                for position in pl.range(cursor, slots * weight_waves):
-                                    column = position // slots * slot_stride + position % slots
-                                    if match == 0 and pl.read(table, [dst, column]) < 0:
-                                        pl.write(table, [dst, column], borrowed)
-                                        pl.write(transfers, [dst, column], one)
-                                        cursor = position + pl.const(1, pl.INDEX)
-                                        match = one
+                                chosen = pl.const(-1, pl.INDEX)
+                                found_empty = pl.const(0, pl.INT32)
+                                for slot in pl.range(slots):
+                                    if pl.read(table, [dst, cold_wave * slot_stride + slot]) < 0:
+                                        if pl.read(cache, [dst, slot]) < 0 and found_empty == 0:
+                                            chosen = slot
+                                            found_empty = one
+                                        if chosen < 0:
+                                            chosen = slot
+                                column = cold_wave * slot_stride + chosen
+                                pl.write(table, [dst, column], borrowed)
+                                pl.write(transfers, [dst, column], one)
+                                pl.write(cache, [dst, chosen], borrowed)
+                                cold_wave = cold_wave + pl.const(1, pl.INDEX)
                     for wave in pl.range(weight_waves):
                         transfer = pl.const(0, pl.INT32)
                         for slot in pl.range(slots):
@@ -484,13 +534,16 @@ def plan_routes(
     location_tids = pl.array.create(1, pl.TASK_ID)
     slot_tids = pl.array.create(1, pl.TASK_ID)
     if active_rounds == 0:
+        # The first token block has no earlier local routes. Reuse its zero prefix for earlier ranks.
+        identity_prior = block_prefix[0:1, 0:expert_width]
         identity_ready = _identity_plan(
-            hist, bases, edge_rows, home_groups, allocation, slot_experts, rank, plan_done,
+            hist, bases, edge_rows, home_groups, allocation, slot_experts, identity_prior, rank, plan_done, prefix_done,
             ranks, experts_per_rank, expert_width, owner_width, slot_table_width, materialize_identity,
             slot_transfer, slot_schedule, weight_waves,
+            experts_per_rank if experts_per_rank % 8 == 0 else (experts_per_rank + 14) // 8 * 8,
         )
         identity_locations = _route_locations(
-            indices, active_tokens, hist, block_ordinals, block_prefix, bases, destinations, bases,
+            indices, active_tokens, block_ordinals, block_prefix, bases, destinations, identity_prior,
             prefix_done, identity_ready, identity_ready, rank, ranks, capacity, experts_per_rank, topk,
             expert_width, grouped_cap, True, "moonep_identity_locations",
         )
@@ -504,7 +557,7 @@ def plan_routes(
             slots, expert_width, owner_width, weight_waves,
         )
         borrowed_locations = _route_locations(
-            indices, active_tokens, hist, block_ordinals, block_prefix, bases, destinations, lookup,
+            indices, active_tokens, block_ordinals, block_prefix, bases, destinations, lookup,
             prefix_done, borrowed_layout, borrowed_edges, rank, ranks, capacity, experts_per_rank, topk,
             expert_width, grouped_cap, False, "moonep_route_locations",
         )
@@ -518,22 +571,34 @@ def plan_routes(
 @pl.jit.inline(auto_scope=False)
 def _identity_plan(
     hist: pld.DistributedTensor, bases: pl.Tensor, edge_rows: pl.Tensor, home_groups: pl.Tensor,
-    allocation: pl.Tensor, slot_experts: pl.Tensor, rank: pl.Scalar[pl.INDEX], plan_done: pl.Scalar[pl.TASK_ID],
+    allocation: pl.Tensor, slot_experts: pl.Tensor, identity_prior: pl.Tensor,
+    rank: pl.Scalar[pl.INDEX], plan_done: pl.Scalar[pl.TASK_ID], prefix_done: pl.Scalar[pl.TASK_ID],
     ranks: pl.constexpr, experts_per_rank: pl.constexpr, expert_width: pl.constexpr, owner_width: pl.constexpr,
     slot_table_width: pl.constexpr, materialize_identity: pl.constexpr,
-    slot_transfer: pl.Tensor, slot_schedule: pl.Tensor, weight_waves: pl.constexpr,
+    slot_transfer: pl.Tensor, slot_schedule: pl.Tensor, weight_waves: pl.constexpr, hist_width: pl.constexpr,
 ):
-    with pl.spmd(ranks, name_hint="moonep_identity_plan", deps=[plan_done]) as ready:
+    with pl.spmd(ranks, name_hint="moonep_identity_plan", deps=[plan_done, prefix_done]) as ready:
         owner = pl.tile.get_block_idx()
-        totals = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
+        owner_start = owner * experts_per_rank
+        if experts_per_rank % 8 == 0:
+            hist_start = owner_start
+        else:
+            # An unaligned shard spans at most one extra 32-byte GM block.
+            hist_start = pl.min(owner_start // 8 * 8, expert_width - hist_width)
+        first = owner_start - hist_start
+        totals = pl.tile.full([1, hist_width], dtype=pl.INT32, value=0)
         for source in pl.range(ranks):
-            totals = pl.add(totals, pl.load(hist, [source, 0], [1, expert_width]))
+            if experts_per_rank % INDEX_WIDTH == 0:
+                if source == rank:
+                    identity_prior = pl.store(totals, [0, owner_start], identity_prior)
+            owner_counts = pl.load(hist, [source, hist_start], [1, hist_width])
+            totals = pl.add(totals, owner_counts)
         owner_bases = pl.tile.full([1, expert_width], dtype=pl.INT32, value=-1)
         groups = pl.tile.full([experts_per_rank, INDEX_WIDTH], dtype=pl.INT32, value=0)
         base = pl.const(0, pl.INT32)
         for local_expert in pl.range(experts_per_rank):
-            global_expert = owner * experts_per_rank + local_expert
-            rows = pl.read(totals, [0, global_expert])
+            global_expert = owner_start + local_expert
+            rows = pl.read(totals, [0, first + local_expert])
             if rows > 0:
                 pl.write(owner_bases, [0, global_expert], base)
                 pl.write(groups, [local_expert, 0], base)
@@ -543,6 +608,13 @@ def _identity_plan(
         bases = pl.store(owner_bases, [owner, 0], bases)
         if owner == rank:
             home_groups = pl.store(groups, [0, 0], home_groups)
+            if experts_per_rank % INDEX_WIDTH != 0:
+                # One writer owns the prefix row when adjacent owners share a cache line.
+                prior = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
+                for earlier in pl.range(rank):
+                    earlier_counts = pl.load(hist, [earlier, 0], [1, expert_width])
+                    prior = pl.add(prior, earlier_counts)
+                identity_prior = pl.store(prior, [0, 0], identity_prior)
 
         source_counts = pl.load(hist, [owner, 0], [1, expert_width])
         edges = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
@@ -557,7 +629,7 @@ def _identity_plan(
         if materialize_identity:
             audit_alloc = pl.tile.full([ranks, owner_width], dtype=pl.INT32, value=0)
             for audit_local in pl.range(experts_per_rank):
-                pl.write(audit_alloc, [owner, audit_local], pl.read(totals, [0, owner * experts_per_rank + audit_local]))
+                pl.write(audit_alloc, [owner, audit_local], pl.read(totals, [0, first + audit_local]))
             audit_cube = pl.tile.reshape(audit_alloc, [1, ranks, owner_width])
             allocation = pl.store(audit_cube, [owner, 0, 0], allocation)
             empty_slots = pl.tile.full([1, slot_table_width], dtype=pl.INT32, value=-1)
@@ -611,15 +683,16 @@ def _borrowed_layout(
         src = pl.tile.get_block_idx()
         quotas = pl.load(owner_allocation, [0, 0], [ranks * ranks, owner_width])
         counts = pl.load(hist, [0, 0], [ranks, expert_width])
+        directory = pl.tile.create([7, 2 * expert_width], dtype=pl.INT32)
+        if src == rank:
+            directory = pl.tile.full([7, 2 * expert_width], dtype=pl.INT32, value=-1)
         totals = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
-        prior_counts = pl.tile.full([1, expert_width], dtype=pl.INT32, value=0)
         for peer in pl.range(ranks):
-            peer_counts = pl.load(hist, [peer, 0], [1, expert_width])
+            if src == rank and peer == src:
+                directory = pl.tile.assemble(directory, totals, [1, 0])
+            peer_counts = pl.tile.slice(counts, [1, expert_width], [peer, 0])
             totals = pl.add(totals, peer_counts)
-            if peer < src:
-                prior_counts = pl.add(prior_counts, peer_counts)
         edges = pl.tile.full([1, INDEX_WIDTH], dtype=pl.INT32, value=0)
-        directory = pl.tile.full([7, 2 * expert_width], dtype=pl.INT32, value=-1)
         cursor = pl.const(0, pl.INDEX)
         for e in pl.range(ranks * experts_per_rank):
             owner_rank = e // experts_per_rank
@@ -629,7 +702,6 @@ def _borrowed_layout(
             if home == pl.read(totals, [0, e]):
                 old_home = pl.read(edges, [0, owner_rank])
                 pl.write(edges, [0, owner_rank], old_home + src_count)
-                pl.write(directory, [1, e], pl.read(prior_counts, [0, e]))
             else:
                 src_quota = pl.read(quotas, [owner_rank * ranks + src, local_e])
                 keep = pl.min(src_count, src_quota)
@@ -641,9 +713,10 @@ def _borrowed_layout(
                     assigned_prior = pl.read(quotas, [owner_rank * ranks + previous, local_e])
                     supply_start = supply_start + pl.max(supplied - assigned_prior, pl.const(0, pl.INT32))
                 supply_end = supply_start + src_count - keep
-                pl.write(directory, [1, e], supply_start)
-                pl.write(directory, [2, e], keep)
-                pl.write(directory, [3, e], pl.cast(cursor, pl.INT32))
+                if src == rank:
+                    pl.write(directory, [1, e], supply_start)
+                    pl.write(directory, [2, e], keep)
+                    pl.write(directory, [3, e], pl.cast(cursor, pl.INT32))
                 first = cursor
                 demand_start = pl.const(0, pl.INT32)
                 for receiver in pl.range(ranks):
@@ -654,12 +727,14 @@ def _borrowed_layout(
                     if overlap > 0:
                         old_remote = pl.read(edges, [0, receiver])
                         pl.write(edges, [0, receiver], old_remote + overlap)
-                        pl.write(directory, [4, cursor], pl.cast(receiver, pl.INT32))
-                        pl.write(directory, [5, cursor], demand_end)
-                        pl.write(directory, [6, cursor], retained - demand_start)
-                        cursor = cursor + 1
+                        if src == rank:
+                            pl.write(directory, [4, cursor], pl.cast(receiver, pl.INT32))
+                            pl.write(directory, [5, cursor], demand_end)
+                            pl.write(directory, [6, cursor], retained - demand_start)
+                            cursor = cursor + 1
                     demand_start = demand_end
-                pl.write(directory, [0, e], pl.cast(cursor - first, pl.INT32))
+                if src == rank:
+                    pl.write(directory, [0, e], pl.cast(cursor - first, pl.INT32))
         edge_rows = pl.store(edges, [src, 0], edge_rows)
         if src == rank:
             lookup = pl.store(directory, [0, 0], lookup)
@@ -668,7 +743,7 @@ def _borrowed_layout(
 
 @pl.jit.inline(auto_scope=False)
 def _route_locations(
-    indices: pl.Tensor, active_tokens: pl.Scalar[pl.INT32], hist: pld.DistributedTensor,
+    indices: pl.Tensor, active_tokens: pl.Scalar[pl.INT32],
     block_ordinals: pl.Tensor, block_prefix: pl.Tensor, bases: pl.Tensor, destinations: pl.Tensor, lookup: pl.Tensor,
     prefix_done: pl.Scalar[pl.TASK_ID], layout_done: pl.Scalar[pl.TASK_ID], lookup_done: pl.Scalar[pl.TASK_ID],
     rank: pl.Scalar[pl.INDEX], ranks: pl.constexpr, capacity: pl.constexpr, experts_per_rank: pl.constexpr,
@@ -685,11 +760,12 @@ def _route_locations(
         if loc_live > 0:
             loc_ids = pl.load(indices, [loc_start, 0], [TOKEN_TILE, INDEX_WIDTH], valid_shape=[loc_live, topk])
             loc_ordinals = pl.load(block_ordinals, [loc_block, 0], [1, TOKEN_TILE * topk])
-            loc_prior = pl.load(block_prefix, [loc_block, 0], [1, expert_width])
             loc_bases_all = pl.load(bases, [0, 0], [ranks, expert_width])
             if identity:
-                for loc_source in pl.range(rank):
-                    loc_prior = pl.add(loc_prior, pl.load(hist, [loc_source, 0], [1, expert_width]))
+                loc_prior = pl.load(lookup, [0, 0], [1, expert_width])
+                if loc_block > 0:
+                    local_prefix = pl.load(block_prefix, [loc_block, 0], [1, expert_width])
+                    loc_prior = pl.add(loc_prior, local_prefix)
                 for route in pl.range(loc_live * topk):
                     expert = pl.cast(pl.read(loc_ids, [route // topk, route % topk]), pl.INDEX)
                     owner = expert // experts_per_rank
@@ -698,6 +774,7 @@ def _route_locations(
                     address = pl.cast(owner * grouped_cap + row, pl.INT32)
                     pl.write(loc_locations, [route // topk, route % topk], address)
             else:
+                loc_prior = pl.load(block_prefix, [loc_block, 0], [1, expert_width])
                 directory = pl.load(lookup, [0, 0], [7, 2 * expert_width])
                 for loc_route in pl.range(loc_live * topk):
                     e = pl.cast(pl.read(loc_ids, [loc_route // topk, loc_route % topk]), pl.INDEX)
@@ -828,7 +905,7 @@ def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2, 
     finish = loads.copy()
     fanout = [0] * ranks
     sending = set()
-    cold_peers = set()
+    cold_experts = [[] for _ in range(ranks)]
     source = [-1] * ranks
     foreign = [{} for _ in range(ranks)]
     moves = []
@@ -861,34 +938,54 @@ def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2, 
             break
         donor = donors[0]
         hot = max(range(experts_per_rank), key=owned[donor].__getitem__)
+        owner_base = donor * experts_per_rank
+        reusable = []
+        group_limit = slots + weight_waves - 1
+        for dst in range(ranks):
+            hits = []
+            for expert in cache[dst] + cold_experts[dst]:
+                if expert < 0 or expert // experts_per_rank != donor:
+                    continue
+                local = expert - owner_base
+                free_group = len(foreign[dst]) < group_limit or local in foreign[dst]
+                if owned[donor][local] >= hit_min and free_group:
+                    hits.append(local)
+            reusable.append(hits)
         receivers = []
         resident_choices = []
         for _leg in range(2):
-            new_count = sum(not hit and r not in cold_peers for _, r, hit in receivers)
+            new_count = sum(not hit for _, _, hit in receivers)
             ordinal = fanout[donor] + new_count + 1
             choices = []
             for dst in range(ranks):
                 if dst == donor or dst in sending or source[dst] not in (-1, donor):
                     continue
-                if len(foreign[dst]) >= slots * weight_waves or any(picked == dst for _, picked, _ in receivers):
-                    continue
-                hit = donor * experts_per_rank + hot in cache[dst]
-                if not hit and (not cold_ok or (dst not in cold_peers and ordinal > max_donor_fanout)):
+                if any(picked == dst for _, picked, _ in receivers):
                     continue
                 start = finish[dst]
-                if not hit and dst not in cold_peers:
+                hits = reusable[dst]
+                if hits:
+                    affinity = max(counts[dst][owner_base + local] for local in hits)
+                    if _leg == 0 and start < current:
+                        for slot, local in enumerate(hits):
+                            available = [0] * experts_per_rank
+                            available[local] = owned[donor][local]
+                            chosen = pick_expert(available, current - start, 2, grouped_cap - footprint[dst], hit_min)
+                            if chosen is not None:
+                                _, moved = chosen
+                                cost = max(current - moved, start + moved)
+                                if cost < current:
+                                    local_affinity = counts[dst][owner_base + local]
+                                    resident_choices.append((cost, -local_affinity, dst, slot, local, moved, start))
+                else:
+                    if not cold_ok or ordinal > max_donor_fanout:
+                        continue
+                    if len(cold_experts[dst]) >= weight_waves or len(foreign[dst]) >= group_limit:
+                        continue
                     start = max(start, arrival * ordinal)
-                affinity = counts[dst][donor * experts_per_rank + hot]
-                if _leg == 0 and hit and start < current:
-                    available = [rows if e == hot else 0 for e, rows in enumerate(owned[donor])]
-                    chosen = pick_expert(available, current - start, 2, grouped_cap - footprint[dst], hit_min)
-                    if chosen is not None:
-                        _, moved = chosen
-                        cost = max(current - moved, start + moved)
-                        if cost < current:
-                            resident_choices.append((cost, -affinity, dst, moved, start))
+                    affinity = counts[dst][owner_base + hot]
                 if start < current:
-                    choices.append((start, not hit, -affinity, dst))
+                    choices.append((start, not hits, -affinity, dst))
             if not choices:
                 break
             start, cold, _, dst = min(choices)
@@ -905,7 +1002,7 @@ def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2, 
                 numerator, denominator = left - start, 2
                 if size == 2 and leg == 0:
                     numerator, denominator = left + receivers[1][0] - 2 * start, 3
-                available = [rows if e == hot else 0 for e, rows in enumerate(work)] if hit else work
+                available = [rows if e in reusable[dst] else 0 for e, rows in enumerate(work)] if hit else work
                 chosen = pick_expert(available, numerator, denominator, grouped_cap - footprint[dst],
                                      hit_min if hit else threshold)
                 if chosen is None:
@@ -920,18 +1017,19 @@ def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2, 
                 proposal_peak = cost
                 proposal = candidate
         if resident_choices:
-            cost, _, dst, moved, start = min(resident_choices)
+            cost, _, dst, _, expert, moved, start = min(resident_choices)
             if cost <= proposal_peak:
-                proposal = [(dst, hot, moved, start)]
+                proposal = [(dst, expert, moved, start)]
         if not proposal:
             break
         for dst, expert, rows, start in proposal:
             source[dst] = donor
             sending.add(donor)
-            if donor * experts_per_rank + expert not in cache[dst] and dst not in cold_peers:
-                cold_peers.add(dst)
-                fanout[donor] += 1
             old = foreign[dst].get(expert, 0)
+            global_expert = owner_base + expert
+            if old == 0 and global_expert not in cache[dst]:
+                cold_experts[dst].append(global_expert)
+                fanout[donor] += 1
             foreign[dst][expert] = old + rows
             footprint[dst] += padded(old + rows) - padded(old)
             owned[donor][expert] -= rows
@@ -942,7 +1040,7 @@ def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2, 
             moves.append((donor, dst, expert, rows))
         after = max(finish)
         gain = peak - after
-        if after < best_peak and (gain > margin or (not cold_peers and gain >= hit_gain)):
+        if after < best_peak and (gain > margin or (not any(fanout) and gain >= hit_gain)):
             accepted = len(moves)
             best_peak = after
 
@@ -964,6 +1062,7 @@ def _slot_plan(allocation, resident_slot, table_width, weight_waves=1):
     schedule = torch.full((ranks, weight_waves, INDEX_WIDTH), -1, dtype=torch.int32)
     schedule[:, :, 1] = 0
     for dst in range(ranks):
+        cached = resident_slot[dst].tolist()
         cold = []
         for owner in range(ranks):
             if owner == dst:
@@ -971,25 +1070,29 @@ def _slot_plan(allocation, resident_slot, table_width, weight_waves=1):
             for local, rows in enumerate(allocation[owner, dst].tolist()):
                 if rows:
                     expert = owner * experts_per_rank + local
-                    cached = resident_slot[dst].tolist()
                     if expert in cached:
                         table[dst, cached.index(expert)] = expert
                     else:
                         cold.append(expert)
-        free = [w * stride + s for w in range(weight_waves) for s in range(slots) if table[dst, w * stride + s] < 0]
-        if len(cold) > len(free):
-            raise ValueError("foreign allocations exceed the configured slot rounds")
-        for col, expert in zip(free, cold):
-            table[dst, col] = expert
-            transfers[dst, col] = 1
+        next_cold = 0
         for wave in range(weight_waves):
+            free = [slot for slot in range(slots) if table[dst, wave * stride + slot] < 0]
+            if next_cold < len(cold) and free:
+                slot = min(free, key=lambda s: cached[s] >= 0)
+                col = wave * stride + slot
+                table[dst, col] = cold[next_cold]
+                transfers[dst, col] = 1
+                next_cold += 1
             for slot in range(slots):
                 col = wave * stride + slot
                 expert = int(table[dst, col])
                 if expert >= 0:
                     schedule[dst, wave, 0] = expert // experts_per_rank
                     schedule[dst, wave, 1] |= transfers[dst, col]
+                    cached[slot] = expert
                     resident_slot[dst, slot] = expert
+        if next_cold != len(cold):
+            raise ValueError("cold experts exceed the available weight waves")
     return table, transfers, schedule
 
 
@@ -1084,7 +1187,7 @@ def _specs(ranks, capacity, experts_per_rank, topk, slots, case):
     from golden import TensorSpec
 
     experts = ranks * experts_per_rank
-    counts = torch.tensor([capacity - r for r in range(ranks)], dtype=torch.int32)
+    counts = torch.tensor([max(0, capacity - r) for r in range(ranks)], dtype=torch.int32)
     ids = torch.full((ranks, capacity, topk), -1, dtype=torch.int32)
     rng = torch.Generator().manual_seed(2412)
     for src, n in enumerate(counts.tolist()):
@@ -1098,17 +1201,19 @@ def _specs(ranks, capacity, experts_per_rank, topk, slots, case):
                 local = (token + torch.arange(topk) // 2) % experts_per_rank
                 selected = donor * experts_per_rank + local
             else:
-                size = experts_per_rank if token % 5 < 3 else experts
+                size = max(topk, experts_per_rank) if token % 5 < 3 else experts
                 selected = torch.randperm(size, generator=rng)[:topk]
             ids[src, token] = selected
 
+    expert_width = (experts + EXPERT_TILE - 1) // EXPERT_TILE * EXPERT_TILE
+    owner_width = (experts_per_rank + EXPERT_TILE - 1) // EXPERT_TILE * EXPERT_TILE
     slot_width = (slots + EXPERT_TILE - 1) // EXPERT_TILE * EXPERT_TILE
     table_width = max_foreign_waves(ranks, experts_per_rank, slots) * slot_width
     return [
         TensorSpec("indices", list(ids.shape), torch.int32, init_value=ids),
         TensorSpec("counts", [ranks], torch.int32, init_value=counts),
-        TensorSpec("allocation", [ranks, ranks, ranks, experts_per_rank], torch.int32),
-        TensorSpec("bases", [ranks, ranks, experts], torch.int32),
+        TensorSpec("allocation", [ranks, ranks, ranks, owner_width], torch.int32),
+        TensorSpec("bases", [ranks, ranks, expert_width], torch.int32),
         TensorSpec("slot_experts", [ranks, ranks, table_width], torch.int32),
         TensorSpec("edge_rows", [ranks, ranks, INDEX_WIDTH], torch.int32),
         TensorSpec("destinations", [ranks, capacity, INDEX_WIDTH], torch.int32),
