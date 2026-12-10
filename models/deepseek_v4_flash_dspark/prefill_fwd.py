@@ -145,6 +145,12 @@ def _add_prefill_ep_options(parser):
                         default=env.get("PYPTO_DSPARK_MOONEP_WORKERS_PER_SLOT", "4"))
     parser.add_argument("--moonep-max-donor-fanout", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_MAX_DONOR_FANOUT", "2"))
+    parser.add_argument("--moonep-persistent-slots", type=int,
+                        default=env.get("PYPTO_DSPARK_MOONEP_PERSISTENT_SLOTS", "1"),
+                        help="persist per-layer borrowed expert slots across prefill steps (1=on, 0=off)")
+    parser.add_argument("--moonep-relay", type=int,
+                        default=env.get("PYPTO_DSPARK_MOONEP_RELAY", "1"),
+                        help="enable multi-owner relay from cached resident slots (1=on, 0=off)")
 
 
 _ep_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -165,6 +171,8 @@ if PREFILL_EP_BACKEND == "moonep":
         MOONEP_WAVE_CAPACITY, N_RANKS, N_LOCAL, _ep_options.moonep_slots,
         _ep_options.moonep_workers_per_slot, _ep_options.moonep_min_copy_rows,
         _ep_options.moonep_max_donor_fanout, _ep_options.moonep_weight_waves, _ep_options.moonep_arrival_rows,
+        persist_slots=bool(_ep_options.moonep_persistent_slots),
+        enable_relay=bool(_ep_options.moonep_relay),
     )
 
 
@@ -183,6 +191,13 @@ def _with_prefill_ep_windows(function):
     import linecache
 
     slots = _ep_options.moonep_slots
+    borrowing_enabled = (
+        _ep_options.moonep_min_copy_rows <= N_RANKS * MOONEP_WAVE_CAPACITY * TOPK
+        and _ep_options.moonep_min_copy_rows < 99999
+    )
+    cache_layers = MODEL_CONFIG.num_hidden_layers if (_ep_options.moonep_persistent_slots and borrowing_enabled) else 1
+    total_slots = cache_layers * slots
+    slot_stride = (slots + 15) // 16 * 16
     rows = grouped_capacity(N_RANKS, MOONEP_WAVE_CAPACITY, N_LOCAL, TOPK, _ep_options.moonep_min_copy_rows)
     expert_width = (N_EXPERTS_GLOBAL + 15) // 16 * 16
     signals = ("hist_signal", "x_signal", "y_signal", "x_retired_signal", "retired_signal", "w13_signal", "w2_signal")
@@ -193,9 +208,10 @@ def _with_prefill_ep_windows(function):
         ("y_window", [rows, D], "BF16"),
         ("hist_signal", [2 * N_RANKS, SIGNAL_WIDTH], "INT32"),
         *((name, [N_RANKS, SIGNAL_WIDTH], "INT32") for name in signals[1:]),
-        ("slot_w1", [slots * MOE_INTER, D], "INT8"), ("slot_s1", [slots, MOE_INTER], "FP32"),
-        ("slot_w3", [slots * MOE_INTER, D], "INT8"), ("slot_s3", [slots, MOE_INTER], "FP32"),
-        ("slot_w2", [slots * D, MOE_INTER], "INT8"), ("slot_s2", [slots, D], "FP32"),
+        ("slot_w1", [total_slots * MOE_INTER, D], "INT8"), ("slot_s1", [total_slots, MOE_INTER], "FP32"),
+        ("slot_w3", [total_slots * MOE_INTER, D], "INT8"), ("slot_s3", [total_slots, MOE_INTER], "FP32"),
+        ("slot_w2", [total_slots * D, MOE_INTER], "INT8"), ("slot_s2", [total_slots, D], "FP32"),
+        ("resident_table", [cache_layers * N_RANKS, slot_stride], "INT32"),
     ]
     native = ["recv_meta", "recv_x", "recv_aux", "arrived", "data_arrived", "routed_y_buf", "combine_arrived", "stage_done"]
 
