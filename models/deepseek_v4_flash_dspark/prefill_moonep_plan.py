@@ -17,6 +17,7 @@ SIGNAL_WIDTH = 128
 TOKEN_TILE = 64
 EXPERT_TILE = 16
 PREFILL_RECV_TILE = 16
+MIN_SCORE_BASE = 8
 
 
 def max_foreign_waves(ranks, experts_per_rank, slots):
@@ -106,11 +107,13 @@ def exchange_route_histogram(
 def create_resident_slots(ranks: pl.constexpr, slots: pl.constexpr):
     """Start a layer with no valid borrowed weights."""
     resident_slot = pl.create_tensor([ranks, slots], dtype=pl.INT32)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_slot_init"):
+    resident_score = pl.create_tensor([ranks, slots], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_slot_init") as initialized:
         for dst in pl.range(ranks):
             for slot in pl.range(slots):
                 pl.write(resident_slot, [dst, slot], pl.const(-1, pl.INT32))
-    return resident_slot
+                pl.write(resident_score, [dst, slot], pl.const(0, pl.INT32))
+    return resident_slot, resident_score, initialized
 
 
 @pl.jit.inline(auto_scope=False)
@@ -118,14 +121,18 @@ def load_resident_slots(
     resident_table: pld.DistributedTensor, layer_row_base: pl.Scalar[pl.INDEX],
     ranks: pl.constexpr, slots: pl.constexpr, ready_dep: pl.Scalar[pl.TASK_ID],
 ):
-    """Load this layer's persistent resident slots (zero-init safe: stored as expert_id + 1)."""
+    """Load this layer's encoded expert IDs and heat scores."""
     resident_slot = pl.create_tensor([ranks, slots], dtype=pl.INT32)
+    resident_score = pl.create_tensor([ranks, slots], dtype=pl.INT32)
+    score_base = pl.max(slots, MIN_SCORE_BASE)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_slot_load", deps=[ready_dep]) as loaded:
         for dst in pl.range(ranks):
             for slot in pl.range(slots):
                 encoded = pl.read(resident_table, [layer_row_base + dst, slot])
                 pl.write(resident_slot, [dst, slot], encoded - pl.const(1, pl.INT32))
-    return resident_slot, loaded
+                score = pl.read(resident_table, [layer_row_base + dst, score_base + slot])
+                pl.write(resident_score, [dst, slot], score)
+    return resident_slot, resident_score, loaded
 
 
 @pl.jit.inline(auto_scope=False)
@@ -134,11 +141,12 @@ def moonep_plan_borrow(
     received: pl.Scalar[pl.TASK_ID], ranks: pl.constexpr, experts_per_rank: pl.constexpr, slots: pl.constexpr,
     expert_width: pl.constexpr, owner_width: pl.constexpr, slot_table_width: pl.constexpr,
     grouped_cap: pl.constexpr, min_copy_rows: pl.constexpr, max_donor_fanout: pl.constexpr,
-    resident_slot: pl.Tensor, slot_transfer: pl.Tensor, weight_waves: pl.constexpr, slot_schedule: pl.Tensor,
+    resident_slot: pl.Tensor, resident_score: pl.Tensor, slot_transfer: pl.Tensor,
+    weight_waves: pl.constexpr, slot_schedule: pl.Tensor,
     route_capacity: pl.constexpr, arrival_rows: pl.constexpr, hist_base: pl.Scalar[pl.INDEX],
     prev_plan_done: pl.Scalar[pl.TASK_ID],
     resident_table: pld.DistributedTensor, layer_row_base: pl.Scalar[pl.INDEX],
-    persist_slots: pl.constexpr = False, enable_relay: pl.constexpr = False,
+    persist_slots: pl.constexpr = False, enable_relay: pl.constexpr = False, max_cold_per_wave: pl.constexpr = 0,
 ):
     """Stage peak-rank migrations and publish the last globally improving set of transfers."""
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="moonep_plan_borrow", deps=[received, prev_plan_done]) as slot_ready:
@@ -288,7 +296,8 @@ def moonep_plan_borrow(
                                                 resident_rows = res_moved
                                                 resident_affinity = affinity
                                 sender = pl.read(cold_sender, [0, r])
-                                can_fill = cold_ok and free_group and paid < weight_waves
+                                cold_budget_ok = max_cold_per_wave <= 0 or cold_count < max_cold_per_wave
+                                can_fill = cold_ok and free_group and paid < weight_waves and cold_budget_ok
                                 if hit_expert >= 0 or (can_fill and (sender < 0 or sender == donor)):
                                     pl.write(hit_experts, [0, r], pl.cast(hit_expert, pl.INT32))
 
@@ -324,7 +333,8 @@ def moonep_plan_borrow(
                                         min_sender_fanout = alt_min
                                     else:
                                         min_sender_fanout = pl.min(alt_min + one, alt_second)
-                                cold_budget = min_sender_fanout < max_donor_fanout
+                                cold_budget_ok = max_cold_per_wave <= 0 or cold_count + new_count < max_cold_per_wave
+                                cold_budget = min_sender_fanout < max_donor_fanout and cold_budget_ok
                                 evict_penalty = zero
                                 if persist_slots and min_copy_rows > 0:
                                     evict_penalty = pl.max(pl.const(128, pl.INT32), pl.cast(min_copy_rows // 2, pl.INT32))
@@ -550,11 +560,16 @@ def moonep_plan_borrow(
                             pl.write(table, [dst, slot], pl.cast(expert, pl.INT32))
                             found = one
                 round_count = pl.const(0, pl.INT32)
+                # Only the first slots columns are live. A3 requires 32-byte physical tile rows.
+                scores = pl.tile.full([ranks, (slots + 7) // 8 * 8], dtype=pl.INT32, value=0)
                 for dst in pl.range(ranks):
+                    if persist_slots or slots > 1:
+                        for slot in pl.range(slots):
+                            pl.write(scores, [dst, slot], pl.read(resident_score, [dst, slot]))
                     last_cold = pl.const(-1, pl.INT32)
                     cold_entries = pl.cast(pl.read(cold_per_peer, [0, dst]), pl.INDEX)
                     for wave in pl.range(weight_waves):
-                        # Place the next accepted cold expert in global-ID order, preferring an empty slot.
+                        # Place accepted cold experts in global-ID order.
                         next_cold = pl.const(ranks * experts_per_rank, pl.INT32)
                         for entry in pl.range(cold_entries):
                             borrowed = pl.read(cache, [dst, slots + entry])
@@ -563,17 +578,27 @@ def moonep_plan_borrow(
                                     next_cold = borrowed
                         has_work = zero
                         chosen = pl.const(-1, pl.INDEX)
-                        found_empty = zero
+                        min_score = pl.const(2147483647, pl.INT32)
                         for slot in pl.range(slots):
                             column = wave * slot_stride + slot
+                            heat = pl.read(scores, [dst, slot])
                             if pl.read(table, [dst, column]) >= 0:
+                                # Only wave-zero warm hits are pinned before cold placement.
                                 has_work = one
+                                if persist_slots or slots > 1:
+                                    boosted = pl.min(heat + pl.const(64, pl.INT32), pl.const(1024, pl.INT32))
+                                    pl.write(scores, [dst, slot], boosted)
                             else:
-                                if chosen < 0:
+                                priority = heat
+                                if pl.read(cache, [dst, slot]) < 0:
+                                    priority = pl.const(-1, pl.INT32)
+                                elif (persist_slots or slots > 1) and wave == 0:
+                                    decay = (heat + pl.const(15, pl.INT32)) // pl.const(16, pl.INT32)
+                                    pl.write(scores, [dst, slot], pl.max(one, heat - decay))
+                                # Empty first, then lowest heat. Strict comparison keeps the first tie.
+                                if priority < min_score:
                                     chosen = slot
-                                if found_empty == 0 and pl.read(cache, [dst, slot]) < 0:
-                                    chosen = slot
-                                    found_empty = one
+                                    min_score = priority
                         round_index = dst * weight_waves + wave
                         if next_cold < ranks * experts_per_rank and chosen >= 0:
                             column = wave * slot_stride + chosen
@@ -591,6 +616,8 @@ def moonep_plan_borrow(
                             pl.write(schedule, [round_index, 3], sched_src_slot)
                             pl.write(cache, [dst, chosen], next_cold)
                             pl.write(resident_slot, [dst, chosen], next_cold)
+                            if persist_slots or slots > 1:
+                                pl.write(scores, [dst, chosen], pl.const(32, pl.INT32))
                             if persist_slots:
                                 pl.write(resident_table, [layer_row_base + dst, chosen], next_cold + one)
                             last_cold = next_cold
@@ -598,6 +625,14 @@ def moonep_plan_borrow(
                         pl.write(schedule, [round_index, 2], has_work)
                         if has_work != 0:
                             round_count = pl.max(round_count, pl.cast(wave + 1, pl.INT32))
+                    if persist_slots or slots > 1:
+                        for slot in pl.range(slots):
+                            if pl.read(cache, [dst, slot]) >= 0:
+                                heat = pl.read(scores, [dst, slot])
+                                pl.write(resident_score, [dst, slot], heat)
+                                if persist_slots:
+                                    score_base = pl.max(slots, MIN_SCORE_BASE)
+                                    pl.write(resident_table, [layer_row_base + dst, score_base + slot], heat)
                 cube = pl.tile.reshape(assignments, [ranks, ranks, owner_width])
                 allocation = pl.store(cube, [0, 0, 0], allocation)
                 slot_experts = pl.store(table, [0, 0], slot_experts)
@@ -619,18 +654,19 @@ def plan_routes(
     expert_width: pl.constexpr, owner_width: pl.constexpr, slot_table_width: pl.constexpr,
     grouped_cap: pl.constexpr, min_copy_rows: pl.constexpr, home_groups: pl.Tensor,
     materialize_identity: pl.constexpr, max_donor_fanout: pl.constexpr,
-    resident_slot: pl.Tensor, slot_transfer: pl.Tensor, weight_waves: pl.constexpr, slot_schedule: pl.Tensor,
+    resident_slot: pl.Tensor, resident_score: pl.Tensor, slot_transfer: pl.Tensor,
+    weight_waves: pl.constexpr, slot_schedule: pl.Tensor,
     arrival_rows: pl.constexpr, hist_base: pl.Scalar[pl.INDEX], prev_plan_done: pl.Scalar[pl.TASK_ID],
     resident_table: pld.DistributedTensor, layer_row_base: pl.Scalar[pl.INDEX],
-    persist_slots: pl.constexpr = False, enable_relay: pl.constexpr = False,
+    persist_slots: pl.constexpr = False, enable_relay: pl.constexpr = False, max_cold_per_wave: pl.constexpr = 0,
 ):
     """Choose the Home-only or borrowed layout and encode source route destinations."""
     plan_flags = pl.create_tensor([1, INDEX_WIDTH], dtype=pl.INT32)
     plan_done = moonep_plan_borrow(
         hist, allocation, slot_experts, plan_flags, received, ranks, experts_per_rank, slots, expert_width,
         owner_width, slot_table_width, grouped_cap, min_copy_rows, max_donor_fanout,
-        resident_slot, slot_transfer, weight_waves, slot_schedule, capacity * topk, arrival_rows, hist_base, prev_plan_done,
-        resident_table, layer_row_base, persist_slots, enable_relay,
+        resident_slot, resident_score, slot_transfer, weight_waves, slot_schedule, capacity * topk, arrival_rows,
+        hist_base, prev_plan_done, resident_table, layer_row_base, persist_slots, enable_relay, max_cold_per_wave,
     )
     active_rounds = pl.read(plan_flags, [0, 0])
     layout_tids = pl.array.create(1, pl.TASK_ID)
@@ -940,14 +976,14 @@ def _make_test(ranks, capacity, experts_per_rank, topk, slots, min_copy_rows, ma
             indices, active, hist, signals, rank, epoch, ranks, capacity, expert_width, topk, hist_base, ready,
         )
         home_groups = pl.create_tensor([experts_per_rank, INDEX_WIDTH], dtype=pl.INT32)
-        resident_slot = create_resident_slots(ranks, slots)
+        resident_slot, resident_score, initialized = create_resident_slots(ranks, slots)
         slot_transfer = pl.create_tensor([ranks, table_width], dtype=pl.INT32)
         slot_schedule = pl.create_tensor([ranks, 1, INDEX_WIDTH], dtype=pl.INT32)
         destinations, _layout, _located, _edges, _slots, _borrow = plan_routes(
             indices, active, hist, ordinals, prefix, allocation, bases, slot_experts, edge_rows, destinations,
             prefix_done, received, rank, ranks, capacity, experts_per_rank, topk, slots,
             expert_width, owner_width, table_width, grouped_cap, min_copy_rows, home_groups, True, max_donor_fanout,
-            resident_slot, slot_transfer, 1, slot_schedule, arrival_rows, hist_base, ready,
+            resident_slot, resident_score, slot_transfer, 1, slot_schedule, arrival_rows, hist_base, initialized,
             signals, pl.const(0, pl.INDEX), False, False,
         )
         return destinations
@@ -976,7 +1012,8 @@ def _make_test(ranks, capacity, experts_per_rank, topk, slots, min_copy_rows, ma
 
 
 def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2, grouped_cap=None,
-              resident_slot=None, weight_waves=1, route_capacity=None, arrival_rows=0):
+              resident_slot=None, weight_waves=1, route_capacity=None, arrival_rows=0, max_cold_per_wave=0,
+              persist_slots=False):
     """Plan a bounded set of weight copies and retain the last improved global peak."""
     import torch
 
@@ -1088,9 +1125,14 @@ def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2, 
                 else:
                     if not cold_ok or ordinal > max_donor_fanout or cold_sender[dst] not in (-1, donor):
                         continue
+                    if max_cold_per_wave > 0 and sum(fanout) + new_count >= max_cold_per_wave:
+                        continue
                     if len(cold_experts[dst]) >= weight_waves or len(foreign[dst]) >= group_limit:
                         continue
-                    start = max(start, arrival * ordinal)
+                    cold_start = arrival * ordinal
+                    if persist_slots and min_copy_rows > 0 and min(cache[dst]) >= 0:
+                        cold_start += max(128, min_copy_rows // 2)
+                    start = max(start, cold_start)
                     affinity = counts[dst][owner_base + hot]
                 if start < current:
                     choices.append((start, not hits, -affinity, dst))
@@ -1158,7 +1200,7 @@ def _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout=2, 
     return allocation
 
 
-def _slot_plan(allocation, resident_slot, table_width, weight_waves=1):
+def _slot_plan(allocation, resident_slot, table_width, weight_waves=1, resident_score=None, persist_slots=False):
     """Place resident experts first and replay writes to each physical slot in round order."""
     import torch
 
@@ -1167,6 +1209,7 @@ def _slot_plan(allocation, resident_slot, table_width, weight_waves=1):
     stride = (slots + INDEX_WIDTH - 1) // INDEX_WIDTH * INDEX_WIDTH
     table = torch.full((ranks, table_width), -1, dtype=torch.int32)
     transfers = torch.zeros_like(table)
+    scores = resident_score.clone() if resident_score is not None else torch.zeros_like(resident_slot)
     schedule = torch.full((ranks, weight_waves, INDEX_WIDTH), -1, dtype=torch.int32)
     schedule[:, :, 2] = 0
     for dst in range(ranks):
@@ -1186,7 +1229,7 @@ def _slot_plan(allocation, resident_slot, table_width, weight_waves=1):
         for wave in range(weight_waves):
             free = [slot for slot in range(slots) if table[dst, wave * stride + slot] < 0]
             if next_cold < len(cold) and free:
-                slot = min(free, key=lambda s: cached[s] >= 0)
+                slot = min(free, key=lambda s: -1 if cached[s] < 0 else int(scores[dst, s]))
                 col = wave * stride + slot
                 table[dst, col] = cold[next_cold]
                 transfers[dst, col] = 1
@@ -1196,17 +1239,28 @@ def _slot_plan(allocation, resident_slot, table_width, weight_waves=1):
             for slot in range(slots):
                 col = wave * stride + slot
                 expert = int(table[dst, col])
+                if persist_slots or slots > 1:
+                    heat = int(scores[dst, slot])
+                    if transfers[dst, col]:
+                        scores[dst, slot] = 32
+                    elif wave == 0 and expert >= 0:
+                        scores[dst, slot] = min(heat + 64, 1024)
+                    elif wave == 0 and cached[slot] >= 0:
+                        scores[dst, slot] = max(1, heat - (heat + 15) // 16)
                 if expert >= 0:
                     schedule[dst, wave, 2] = 1
                     cached[slot] = expert
                     resident_slot[dst, slot] = expert
         if next_cold != len(cold):
             raise ValueError("cold experts exceed the available weight waves")
+    if resident_score is not None and schedule[:, :, 2].any():
+        resident_score.copy_(scores)
     return table, transfers, schedule
 
 
 def _golden(tensors, experts_per_rank, slots, min_copy_rows, case, max_donor_fanout=2,
-            resident_slot=None, weight_waves=1, arrival_rows=0):
+            resident_slot=None, weight_waves=1, arrival_rows=0, resident_score=None, persist_slots=False,
+            max_cold_per_wave=0):
     """Reserve local rows and fill each remaining interval in source order."""
     import torch
 
@@ -1224,12 +1278,14 @@ def _golden(tensors, experts_per_rank, slots, min_copy_rows, case, max_donor_fan
     if resident_slot is None:
         resident_slot = torch.full((ranks, slots), -1, dtype=torch.int32)
     allocation = _allocate(hist, experts_per_rank, slots, min_copy_rows, max_donor_fanout, grouped_cap,
-                           resident_slot, weight_waves, capacity * topk, arrival_rows)
+                           resident_slot, weight_waves, capacity * topk, arrival_rows, max_cold_per_wave, persist_slots)
     tensors["allocation"].zero_()
     tensors["allocation"][:, :, :, :experts_per_rank] = allocation
 
     bases = tensors["bases"][0]
-    table, transfers, schedule = _slot_plan(allocation, resident_slot, tensors["slot_experts"].shape[-1], weight_waves)
+    table, transfers, schedule = _slot_plan(
+        allocation, resident_slot, tensors["slot_experts"].shape[-1], weight_waves, resident_score, persist_slots,
+    )
     tensors["slot_experts"][0].copy_(table)
     if "slot_transfer" in tensors:
         tensors["slot_transfer"].copy_(transfers)

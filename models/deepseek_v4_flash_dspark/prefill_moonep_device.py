@@ -417,7 +417,7 @@ def make_bank_groups(
 
 def make_moonep_prefill_tile(
     capacity, ranks, experts_per_rank, slots=4, workers_per_slot=4, min_copy_rows=0, max_donor_fanout=2, weight_waves=1,
-    arrival_rows=0, persist_slots=False, enable_relay=False,
+    arrival_rows=0, persist_slots=False, enable_relay=False, max_cold_per_wave=0,
 ):
     """Specialize both physical expert banks and the direct-address receive windows."""
     if capacity <= 0 or capacity % T:
@@ -502,7 +502,8 @@ def make_moonep_prefill_tile(
         slot_w2: pld.DistributedTensor,
         slot_s2: pld.DistributedTensor,
         resident_table: pld.DistributedTensor,
-        resident_slot: pl.Tensor, layer_id: pl.Scalar[pl.INT32], active_tokens: pl.Scalar[pl.INT32], rank: pl.Scalar[pl.INDEX],
+        resident_slot: pl.Tensor, resident_score: pl.Tensor,
+        layer_id: pl.Scalar[pl.INT32], active_tokens: pl.Scalar[pl.INT32], rank: pl.Scalar[pl.INDEX],
         epoch: pl.Scalar[pl.INT32], emit_x_retire: pl.Scalar[pl.INT32],
         hist_free: pl.Scalar[pl.TASK_ID], prev_plan: pl.Scalar[pl.TASK_ID],
         prev_x_retired: pl.Scalar[pl.TASK_ID], prev_y_retired: pl.Scalar[pl.TASK_ID],
@@ -553,8 +554,8 @@ def make_moonep_prefill_tile(
             indices, active_tokens, hist, ordinals, prefix, allocation, bases, slot_table, edges, locations,
             prefix_done, hist_done, rank, ranks, capacity, experts_per_rank, TOPK, slots, expert_width,
             owner_width, weight_waves * slot_width, grouped_cap, min_copy_rows, home_groups, False, max_donor_fanout,
-            resident_slot, slot_transfer, weight_waves, slot_schedule, arrival_rows, hist_base, prev_plan,
-            resident_table, layer_row_base, use_persist, use_relay,
+            resident_slot, resident_score, slot_transfer, weight_waves, slot_schedule, arrival_rows, hist_base, prev_plan,
+            resident_table, layer_row_base, use_persist, use_relay, max_cold_per_wave,
         )
         dispatched = dispatch_token_rows(
             x_norm_i8, x_norm_scale, route_weights, locations, active_tokens, edges, x_window,
@@ -693,12 +694,12 @@ def make_moonep_prefill_tile(
 
 def make_prefill_moonep_local(
     capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weight_waves=1,
-    arrival_rows=0, persist_slots=False, enable_relay=False,
+    arrival_rows=0, persist_slots=False, enable_relay=False, max_cold_per_wave=0,
 ):
     """Specialize the MoonEP layer for one local prefill wave capacity."""
     prefill_moonep_tile = make_moonep_prefill_tile(
         capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows, max_donor_fanout, weight_waves,
-        arrival_rows, persist_slots=persist_slots, enable_relay=enable_relay,
+        arrival_rows, persist_slots=persist_slots, enable_relay=enable_relay, max_cold_per_wave=max_cold_per_wave,
     )
     borrowing_enabled = min_copy_rows <= ranks * capacity * TOPK and min_copy_rows < 99999
     use_persist = bool(persist_slots and borrowing_enabled)
@@ -783,13 +784,12 @@ def make_prefill_moonep_local(
         hist_page_free[1] = layer_start
         plan_done = pl.array.create(1, pl.TASK_ID)
         if use_persist:
-            resident_slot, slot_loaded = load_resident_slots(
+            resident_slot, resident_score, slot_loaded = load_resident_slots(
                 resident_table, pl.cast(layer_id, pl.INDEX) * ranks, ranks, slots, layer_start,
             )
-            plan_done[0] = slot_loaded
         else:
-            resident_slot = create_resident_slots(ranks, slots)
-            plan_done[0] = layer_start
+            resident_slot, resident_score, slot_loaded = create_resident_slots(ranks, slots)
+        plan_done[0] = slot_loaded
         x_free = pl.array.create(1, pl.TASK_ID)
         x_free[0] = layer_start
         y_free = pl.array.create(1, pl.TASK_ID)
@@ -860,7 +860,7 @@ def make_prefill_moonep_local(
                     ffn_wave, hist, x_window, y_window,
                     hist_signal, x_signal, y_signal, x_retired_signal, retired_signal, w13_signal, w2_signal,
                     slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2, resident_table,
-                    resident_slot, layer_id, wave_rows_i32, rank, moe_epoch, emit_x_retire,
+                    resident_slot, resident_score, layer_id, wave_rows_i32, rank, moe_epoch, emit_x_retire,
                     hist_free, prev_plan, prev_x_retired, prev_y_retired,
                 )
                 plan_done[0] = planned
@@ -984,7 +984,7 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
         comb = pl.create_tensor([T, HC_MULT * HC_MULT], dtype=pl.FP32)
         hc_pre(x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, x_mixed, post, comb)
         ffn_out = pl.create_tensor([T, D], dtype=pl.BF16)
-        resident_slot = create_resident_slots(ranks, slots)
+        resident_slot, resident_score, slot_loaded = create_resident_slots(ranks, slots)
         inputs_ready = pl.system.task_dummy(deps=[])
         _t_combined, _t_x_ret, _t_y_ret, _t_plan = tile(
             x_mixed, norm_w, gate_w, gate_bias, tid2eid, input_ids,
@@ -992,9 +992,9 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
             shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
             ffn_out, hist, x_window, y_window, hist_signal, x_signal, y_signal, x_retired_signal,
             retired_signal, w13_signal, w2_signal, slot_w1, slot_s1, slot_w3, slot_s3, slot_w2, slot_s2,
-            hist_signal, resident_slot, layer_id, num_tokens, rank, epoch,
+            hist_signal, resident_slot, resident_score, layer_id, num_tokens, rank, epoch,
             pl.const(0, pl.INT32),
-            inputs_ready, inputs_ready, inputs_ready, inputs_ready,
+            inputs_ready, slot_loaded, inputs_ready, inputs_ready,
         )
         hc_post(ffn_out, x_hc, post, comb, x_next, pl.const(-1, pl.INT32), T_TILE=8)
         return x_next

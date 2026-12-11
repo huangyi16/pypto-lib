@@ -145,6 +145,9 @@ def _add_prefill_ep_options(parser):
                         default=env.get("PYPTO_DSPARK_MOONEP_WORKERS_PER_SLOT", "4"))
     parser.add_argument("--moonep-max-donor-fanout", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_MAX_DONOR_FANOUT", "2"))
+    parser.add_argument("--moonep-max-cold-per-wave", type=int,
+                        default=env.get("PYPTO_DSPARK_MOONEP_MAX_COLD_PER_WAVE", "0"),
+                        help="global cold weight transfer limit per token wave (0 = unlimited)")
     parser.add_argument("--moonep-persistent-slots", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_PERSISTENT_SLOTS", "1"),
                         help="persist per-layer borrowed expert slots across prefill steps (1=on, 0=off)")
@@ -162,7 +165,7 @@ if PREFILL_EP_BACKEND not in ("native", "moonep"):
 
 if PREFILL_EP_BACKEND == "moonep":
     from prefill_moonep_device import PACKED_WIDTH, clear_moonep_signals, make_prefill_moonep_local
-    from prefill_moonep_plan import SIGNAL_WIDTH, grouped_capacity
+    from prefill_moonep_plan import MIN_SCORE_BASE, SIGNAL_WIDTH, grouped_capacity
 
     MOONEP_WAVE_CAPACITY = _ep_options.moonep_wave_capacity or PREFILL_MOE_T_TILE
     if MOONEP_WAVE_CAPACITY <= 0 or MOONEP_WAVE_CAPACITY % T:
@@ -173,6 +176,7 @@ if PREFILL_EP_BACKEND == "moonep":
         _ep_options.moonep_max_donor_fanout, _ep_options.moonep_weight_waves, _ep_options.moonep_arrival_rows,
         persist_slots=bool(_ep_options.moonep_persistent_slots),
         enable_relay=bool(_ep_options.moonep_relay),
+        max_cold_per_wave=_ep_options.moonep_max_cold_per_wave,
     )
 
 
@@ -197,7 +201,8 @@ def _with_prefill_ep_windows(function):
     )
     cache_layers = MODEL_CONFIG.num_hidden_layers if (_ep_options.moonep_persistent_slots and borrowing_enabled) else 1
     total_slots = cache_layers * slots
-    slot_stride = (slots + 15) // 16 * 16
+    score_base = max(slots, MIN_SCORE_BASE)
+    slot_stride = (score_base + slots + 15) // 16 * 16
     rows = grouped_capacity(N_RANKS, MOONEP_WAVE_CAPACITY, N_LOCAL, TOPK, _ep_options.moonep_min_copy_rows)
     expert_width = (N_EXPERTS_GLOBAL + 15) // 16 * 16
     signals = ("hist_signal", "x_signal", "y_signal", "x_retired_signal", "retired_signal", "w13_signal", "w2_signal")
