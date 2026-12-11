@@ -42,12 +42,16 @@ def push_projection(
     workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr,
 ):
     """Send one cold slot's NZ payload and scales from home weights with at most 64 KiB per staging tile."""
-    copied = _push_stripes(
-        payload, scale, slot_table, payload_slots, scale_slots, peer, wave, cold_slot, slot_base, reuse_ready,
-        experts_per_rank, slot_stride, payload_rows, payload_cols, scale_cols, workers_per_slot,
-        chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols,
-    )
-    return copied
+    # reuse_ready orders the slot-table read. Both puts target the peer's window.
+    push_done = pl.array.create(1, pl.TASK_ID)
+    with pl.manual_scope():
+        copied = _push_stripes(
+            payload, scale, slot_table, payload_slots, scale_slots, peer, wave, cold_slot, slot_base, reuse_ready,
+            experts_per_rank, slot_stride, payload_rows, payload_cols, scale_cols, workers_per_slot,
+            chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols,
+        )
+        push_done[0] = copied
+    return push_done[0]
 
 
 @pl.jit.inline(auto_scope=False)

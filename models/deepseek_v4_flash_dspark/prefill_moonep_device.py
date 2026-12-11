@@ -57,9 +57,152 @@ def _make_moonep_expert_tile(grouped_capacity, weight_width, row_tile, weight_fr
     blocks_per_row = D // (W2_ACT_INNER * OUTPUT_ACT_TILE)
     W13_SHAPE = [MOE_INTER, D] if weight_from_nd else [weight_width, MOE_INTER, D]
     W2_SHAPE = [D, MOE_INTER] if weight_from_nd else [weight_width, D, MOE_INTER]
-    W_LAYOUT = pl.ND if weight_from_nd else pl.NZ
+    # Leave slot storage unannotated so the JIT takes the NZ layout from the matmul input.
+    W_LAYOUT = None if weight_from_nd else pl.NZ
     w13_acc_shape = [ROW_TILE, MM_COL_TILE] if weight_from_nd else [1, ROW_TILE, MM_COL_TILE]
     w2_acc_shape = [ROW_TILE, OUTPUT_MM_TILE] if weight_from_nd else [1, ROW_TILE, OUTPUT_MM_TILE]
+
+    weight_offsets = [0] * len(W13_SHAPE)
+    # These are the zero-based argument positions for pl.no_dep on each submit.
+    # The pinned JIT needs bare arguments to infer tensor types before lowering the overrides.
+    # W13 receives its weights or scales at positions 1 and 2, W2 at position 1.
+    w13_no_dep = [1, 2] if weight_from_nd else []
+    w2_no_dep = [1] if weight_from_nd else []
+
+    @pl.jit.incore
+    def prefill_exp_w13_mm(
+        x: pl.Tensor, w1: pl.Tensor[W13_SHAPE, pl.INT8, pl.NZ], w3: pl.Tensor[W13_SHAPE, pl.INT8, pl.NZ],
+        w13_tile_i32: pl.InOut[pl.Tensor], tile_row_start: pl.Scalar[pl.INDEX], weight_row: pl.Scalar[pl.INDEX],
+    ):
+        block = pl.tile.get_block_idx()
+        n0 = block * MM_COL_TILE
+        if n0 < MOE_INTER:
+            w13_acc = pl.create_tensor(w13_acc_shape, dtype=pl.INT32)
+            for k0 in pl.pipeline(0, D, PREFILL_K_TILE, stage=2):
+                x_chunk = x[tile_row_start : tile_row_start + ROW_TILE, k0 : k0 + PREFILL_K_TILE]
+                if weight_from_nd:
+                    w13_chunk = w1[n0 : n0 + MM_COL_TILE, k0 : k0 + PREFILL_K_TILE]
+                else:
+                    w13_chunk = w1[weight_row : weight_row + 1, n0 : n0 + MM_COL_TILE, k0 : k0 + PREFILL_K_TILE]
+                w13_acc = pl.matmul_acc(w13_acc, x_chunk, w13_chunk, b_trans=True, init_cond=k0 == 0)
+            if weight_from_nd:
+                w13_tile_i32[:, n0 : n0 + MM_COL_TILE] = w13_acc
+            else:
+                w13_tile_i32[:, n0 : n0 + MM_COL_TILE] = pl.reshape(w13_acc, [ROW_TILE, MM_COL_TILE])
+        else:
+            up_n0 = (block % (MOE_INTER // MM_COL_TILE)) * MM_COL_TILE
+            w13_acc = pl.create_tensor(w13_acc_shape, dtype=pl.INT32)
+            for k0 in pl.pipeline(0, D, PREFILL_K_TILE, stage=2):
+                x_chunk = x[tile_row_start : tile_row_start + ROW_TILE, k0 : k0 + PREFILL_K_TILE]
+                if weight_from_nd:
+                    w13_chunk = w3[up_n0 : up_n0 + MM_COL_TILE, k0 : k0 + PREFILL_K_TILE]
+                else:
+                    w13_chunk = w3[weight_row : weight_row + 1, up_n0 : up_n0 + MM_COL_TILE, k0 : k0 + PREFILL_K_TILE]
+                w13_acc = pl.matmul_acc(w13_acc, x_chunk, w13_chunk, b_trans=True, init_cond=k0 == 0)
+            if weight_from_nd:
+                w13_tile_i32[:, n0 : n0 + MM_COL_TILE] = w13_acc
+            else:
+                w13_tile_i32[:, n0 : n0 + MM_COL_TILE] = pl.reshape(w13_acc, [ROW_TILE, MM_COL_TILE])
+        return w13_tile_i32
+
+    @pl.jit.incore
+    def prefill_exp_gate_up_quant(
+        x: pl.Tensor, s1: pl.Tensor, s3: pl.Tensor, w13_tile_i32: pl.Tensor,
+        h_tile_fp32: pl.InOut[pl.Tensor], h_tile_i8: pl.InOut[pl.Tensor], h_tile_scale_dq: pl.InOut[pl.Tensor],
+        tile_row_start: pl.Scalar[pl.INDEX], weight_row: pl.Scalar[pl.INDEX], valid_rows: pl.Scalar[pl.INDEX],
+    ):
+        vector_row = pl.tile.get_block_idx() * VEC_ROW_TILE
+        vector_flat_row = tile_row_start + vector_row
+        vector_valid_rows = pl.min(VEC_ROW_TILE, pl.max(valid_rows - vector_row, 0))
+        aux_bytes = pl.load(x, [vector_flat_row, D], [VEC_ROW_TILE, PACKED_AUX_BYTES])
+        x_scale_padded = pl.reinterpret_view(aux_bytes, pl.FP32, shape=[VEC_ROW_TILE, SCALE_PAD])
+        x_scale_transposed = pl.transpose(x_scale_padded, axis1=0, axis2=1)
+        x_scale_tile = pl.reshape(x_scale_transposed[0:1, :], [VEC_ROW_TILE, 1])
+        row_amax = pl.tile.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_AMAX_EPS)
+        reduce_tmp = pl.tile.create([VEC_ROW_TILE, ACT_TILE], dtype=pl.FP32)
+        for inter0 in pl.pipeline(0, MOE_INTER, ACT_TILE, stage=2):
+            gate_i32 = pl.load(w13_tile_i32, [vector_row, inter0], [VEC_ROW_TILE, ACT_TILE])
+            up0 = MOE_INTER + inter0
+            up_i32 = pl.load(w13_tile_i32, [vector_row, up0], [VEC_ROW_TILE, ACT_TILE])
+            gate_fp32 = pl.cast(gate_i32, pl.FP32, mode="none")
+            gate_scaled = pl.row_expand_mul(gate_fp32, x_scale_tile)
+            gate_weight_scale = pl.load(s1, [weight_row, inter0], [1, ACT_TILE])
+            gate_fp32 = pl.col_expand_mul(gate_scaled, gate_weight_scale)
+            up_fp32 = pl.cast(up_i32, pl.FP32, mode="none")
+            up_scaled = pl.row_expand_mul(up_fp32, x_scale_tile)
+            up_weight_scale = pl.load(s3, [weight_row, inter0], [1, ACT_TILE])
+            up_fp32 = pl.col_expand_mul(up_scaled, up_weight_scale)
+            if SWIGLU_LIMIT > 0.0:
+                gate_fp32 = pl.minimum(gate_fp32, SWIGLU_LIMIT)
+                up_fp32 = pl.maximum(pl.minimum(up_fp32, SWIGLU_LIMIT), -SWIGLU_LIMIT)
+            sigmoid = pl.recip(pl.add(pl.exp(pl.neg(gate_fp32)), 1.0))
+            activated_chunk = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
+            h_valid = pl.set_validshape(activated_chunk, vector_valid_rows, ACT_TILE)
+            h_padded = pl.fillpad(h_valid, pad_value=pl.PadValue.zero)
+            h_tile_fp32 = pl.store(h_padded, [vector_row, inter0], h_tile_fp32)
+            h_abs = pl.maximum(h_padded, pl.neg(h_padded))
+            chunk_amax = pl.row_max(h_abs, reduce_tmp)
+            row_amax = pl.maximum(row_amax, pl.reshape(chunk_amax, [1, VEC_ROW_TILE]))
+        scale_max = pl.tile.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_SCALE_MAX)
+        quant_scale = pl.div(scale_max, row_amax)
+        h_tile_scale_dq = pl.store(pl.recip(quant_scale), [0, vector_row], h_tile_scale_dq)
+        quant_scale_col = pl.reshape(quant_scale, [VEC_ROW_TILE, 1])
+        for k0 in pl.pipeline(0, MOE_INTER, H_QUANT_TILE, stage=2):
+            h_quant_chunk = pl.load(h_tile_fp32, [vector_row, k0], [VEC_ROW_TILE, H_QUANT_TILE])
+            h_scaled = pl.row_expand_mul(h_quant_chunk, quant_scale_col)
+            h_i32 = pl.cast(h_scaled, target_type=pl.INT32, mode="rint")
+            h_fp16 = pl.cast(h_i32, target_type=pl.FP16, mode="round")
+            quantized = pl.cast(h_fp16, target_type=pl.INT8, mode="trunc")
+            h_tile_i8 = pl.store(quantized, [vector_row, k0], h_tile_i8)
+        return h_tile_fp32, h_tile_i8, h_tile_scale_dq
+
+    @pl.jit.incore
+    def prefill_exp_w2_mm(
+        h_tile_i8: pl.Tensor, w2: pl.Tensor[W2_SHAPE, pl.INT8, pl.NZ],
+        y_i32: pl.InOut[pl.Tensor], weight_row: pl.Scalar[pl.INDEX],
+    ):
+        block = pl.tile.get_block_idx()
+        d0 = block * OUTPUT_MM_TILE
+        y_acc = pl.create_tensor(w2_acc_shape, dtype=pl.INT32)
+        for k0 in pl.pipeline(0, MOE_INTER, PREFILL_INTER_K_TILE, stage=2):
+            h_w2_chunk = h_tile_i8[:, k0 : k0 + PREFILL_INTER_K_TILE]
+            if weight_from_nd:
+                w2_chunk = w2[d0 : d0 + OUTPUT_MM_TILE, k0 : k0 + PREFILL_INTER_K_TILE]
+            else:
+                w2_chunk = w2[weight_row : weight_row + 1, d0 : d0 + OUTPUT_MM_TILE, k0 : k0 + PREFILL_INTER_K_TILE]
+            y_acc = pl.matmul_acc(y_acc, h_w2_chunk, w2_chunk, b_trans=True, init_cond=k0 == 0)
+        if weight_from_nd:
+            y_i32[:, d0 : d0 + OUTPUT_MM_TILE] = y_acc
+        else:
+            y_i32[:, d0 : d0 + OUTPUT_MM_TILE] = pl.reshape(y_acc, [ROW_TILE, OUTPUT_MM_TILE])
+        return y_i32
+
+    @pl.jit.incore
+    def prefill_exp_w2_act(
+        x: pl.Tensor, s2: pl.Tensor, h_tile_scale_dq: pl.Tensor, y_i32: pl.Tensor, y_tile: pl.InOut[pl.Tensor],
+        tile_row_start: pl.Scalar[pl.INDEX], weight_row: pl.Scalar[pl.INDEX],
+    ):
+        grid_block = pl.tile.get_block_idx()
+        vector_row = (grid_block // blocks_per_row) * VEC_ROW_TILE
+        block = grid_block % blocks_per_row
+        vector_flat_row = tile_row_start + vector_row
+        d_base = block * (W2_ACT_INNER * OUTPUT_ACT_TILE)
+        aux_bytes = pl.load(x, [vector_flat_row, D], [VEC_ROW_TILE, PACKED_AUX_BYTES])
+        scale_padded = pl.reinterpret_view(aux_bytes, pl.FP32, shape=[VEC_ROW_TILE, SCALE_PAD])
+        scale_transposed = pl.transpose(scale_padded, axis1=0, axis2=1)
+        weight_col = pl.reshape(scale_transposed[1:2, :], [VEC_ROW_TILE, 1])
+        dequant_scale = pl.load(h_tile_scale_dq, [0, vector_row], [1, VEC_ROW_TILE])
+        row_scale = pl.mul(pl.reshape(dequant_scale, [VEC_ROW_TILE, 1]), weight_col)
+        for inner in pl.pipeline(W2_ACT_INNER, stage=2):
+            d0 = d_base + inner * OUTPUT_ACT_TILE
+            y_chunk_i32 = pl.load(y_i32, [vector_row, d0], [VEC_ROW_TILE, OUTPUT_ACT_TILE])
+            y_fp32 = pl.cast(y_chunk_i32, target_type=pl.FP32, mode="none")
+            y_scaled = pl.row_expand_mul(y_fp32, row_scale)
+            output_weight_scale = pl.load(s2, [weight_row, d0], [1, OUTPUT_ACT_TILE])
+            y_fp32 = pl.col_expand_mul(y_scaled, output_weight_scale)
+            y_bf16 = pl.cast(y_fp32, pl.BF16, mode="rint")
+            y_tile = pl.store(y_bf16, [vector_row, d0], y_tile)
+        return y_tile
 
     @pl.jit.inline(auto_scope=False)
     def expert_tile(
@@ -68,146 +211,46 @@ def _make_moonep_expert_tile(grouped_capacity, weight_width, row_tile, weight_fr
         w1_in: pl.Tensor[W13_SHAPE, pl.INT8, W_LAYOUT], s1: pl.Tensor,
         w3_in: pl.Tensor[W13_SHAPE, pl.INT8, W_LAYOUT], s3: pl.Tensor,
         w2_in: pl.Tensor[W2_SHAPE, pl.INT8, W_LAYOUT], s2: pl.Tensor,
-        tile_row_start: pl.Scalar[pl.INDEX], weight_row: pl.Scalar[pl.INDEX],
+        flat_base: pl.Scalar[pl.INDEX], offset: pl.Scalar[pl.INDEX], weight_row: pl.Scalar[pl.INDEX],
         valid_rows: pl.Scalar[pl.INDEX],
         input_ready: pl.Scalar[pl.TASK_ID], w2_available: pl.Scalar[pl.TASK_ID], y_free: pl.Scalar[pl.TASK_ID],
     ) -> pl.Scalar[pl.TASK_ID]:
-        if weight_from_nd:
-            w1: pl.Tensor[[MOE_INTER, D], pl.INT8, pl.NZ] = w1_in[:, :]
-            w3: pl.Tensor[[MOE_INTER, D], pl.INT8, pl.NZ] = w3_in[:, :]
-            w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ] = w2_in[:, :]
-        else:
-            w1: pl.Tensor[[weight_width, MOE_INTER, D], pl.INT8, pl.NZ] = w1_in[:, :, :]
-            w3: pl.Tensor[[weight_width, MOE_INTER, D], pl.INT8, pl.NZ] = w3_in[:, :, :]
-            w2: pl.Tensor[[weight_width, D, MOE_INTER], pl.INT8, pl.NZ] = w2_in[:, :, :]
+        tile_row_start = flat_base + offset
+        w1: pl.Tensor[W13_SHAPE, pl.INT8, pl.NZ] = pl.slice(w1_in, W13_SHAPE, weight_offsets)
+        w3: pl.Tensor[W13_SHAPE, pl.INT8, pl.NZ] = pl.slice(w3_in, W13_SHAPE, weight_offsets)
+        w2: pl.Tensor[W2_SHAPE, pl.INT8, pl.NZ] = pl.slice(w2_in, W2_SHAPE, weight_offsets)
         w13_tile_i32 = pl.create_tensor([ROW_TILE, 2 * MOE_INTER], dtype=pl.INT32)
 
-        with pl.spmd((2 * MOE_INTER) // MM_COL_TILE, name_hint="prefill_exp_w13_mm", deps=[input_ready]) as w13_tid:
-            block = pl.tile.get_block_idx()
-            n0 = block * MM_COL_TILE
-            if n0 < MOE_INTER:
-                w13_acc = pl.create_tensor(w13_acc_shape, dtype=pl.INT32)
-                for k0 in pl.pipeline(0, D, PREFILL_K_TILE, stage=2):
-                    x_chunk = x[tile_row_start : tile_row_start + ROW_TILE, k0 : k0 + PREFILL_K_TILE]
-                    if weight_from_nd:
-                        w13_chunk = w1[n0 : n0 + MM_COL_TILE, k0 : k0 + PREFILL_K_TILE]
-                    else:
-                        w13_chunk = w1[weight_row : weight_row + 1, n0 : n0 + MM_COL_TILE, k0 : k0 + PREFILL_K_TILE]
-                    w13_acc = pl.matmul_acc(w13_acc, x_chunk, w13_chunk, b_trans=True, init_cond=k0 == 0)
-                if weight_from_nd:
-                    w13_tile_i32[:, n0 : n0 + MM_COL_TILE] = w13_acc
-                else:
-                    w13_tile_i32[:, n0 : n0 + MM_COL_TILE] = pl.reshape(w13_acc, [ROW_TILE, MM_COL_TILE])
-            else:
-                up_n0 = (block % (MOE_INTER // MM_COL_TILE)) * MM_COL_TILE
-                w13_acc = pl.create_tensor(w13_acc_shape, dtype=pl.INT32)
-                for k0 in pl.pipeline(0, D, PREFILL_K_TILE, stage=2):
-                    x_chunk = x[tile_row_start : tile_row_start + ROW_TILE, k0 : k0 + PREFILL_K_TILE]
-                    if weight_from_nd:
-                        w13_chunk = w3[up_n0 : up_n0 + MM_COL_TILE, k0 : k0 + PREFILL_K_TILE]
-                    else:
-                        w13_chunk = w3[weight_row : weight_row + 1, up_n0 : up_n0 + MM_COL_TILE, k0 : k0 + PREFILL_K_TILE]
-                    w13_acc = pl.matmul_acc(w13_acc, x_chunk, w13_chunk, b_trans=True, init_cond=k0 == 0)
-                if weight_from_nd:
-                    w13_tile_i32[:, n0 : n0 + MM_COL_TILE] = w13_acc
-                else:
-                    w13_tile_i32[:, n0 : n0 + MM_COL_TILE] = pl.reshape(w13_acc, [ROW_TILE, MM_COL_TILE])
+        w13_tile_i32, w13_tid = pl.spmd_submit(
+            prefill_exp_w13_mm, x, w1, w3, w13_tile_i32, tile_row_start, weight_row,
+            core_num=(2 * MOE_INTER) // MM_COL_TILE, deps=[input_ready],
+            attrs={"arg_direction_overrides": w13_no_dep},
+        )
 
         h_tile_fp32 = pl.create_tensor([ROW_TILE, MOE_INTER], dtype=pl.FP32)
         h_tile_i8 = pl.create_tensor([ROW_TILE, MOE_INTER], dtype=pl.INT8)
         h_tile_scale_dq = pl.create_tensor([1, ROW_TILE], dtype=pl.FP32)
-        with pl.spmd((ROW_TILE // VEC_ROW_TILE), name_hint="prefill_exp_gate_up_quant", deps=[w13_tid]) as w13_done:
-            vector_row = pl.tile.get_block_idx() * VEC_ROW_TILE
-            vector_flat_row = tile_row_start + vector_row
-            vector_valid_rows = pl.min(VEC_ROW_TILE, pl.max(valid_rows - vector_row, 0))
-            aux_bytes = pl.load(x, [vector_flat_row, D], [VEC_ROW_TILE, PACKED_AUX_BYTES])
-            x_scale_padded = pl.reinterpret_view(aux_bytes, pl.FP32, shape=[VEC_ROW_TILE, SCALE_PAD])
-            x_scale_transposed = pl.transpose(x_scale_padded, axis1=0, axis2=1)
-            x_scale_tile = pl.reshape(x_scale_transposed[0:1, :], [VEC_ROW_TILE, 1])
-            row_amax = pl.tile.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_AMAX_EPS)
-            reduce_tmp = pl.tile.create([VEC_ROW_TILE, ACT_TILE], dtype=pl.FP32)
-            for inter0 in pl.pipeline(0, MOE_INTER, ACT_TILE, stage=2):
-                gate_i32 = pl.load(w13_tile_i32, [vector_row, inter0], [VEC_ROW_TILE, ACT_TILE])
-                up0 = MOE_INTER + inter0
-                up_i32 = pl.load(w13_tile_i32, [vector_row, up0], [VEC_ROW_TILE, ACT_TILE])
-                gate_fp32 = pl.cast(gate_i32, pl.FP32, mode="none")
-                gate_scaled = pl.row_expand_mul(gate_fp32, x_scale_tile)
-                gate_weight_scale = pl.load(s1, [weight_row, inter0], [1, ACT_TILE])
-                gate_fp32 = pl.col_expand_mul(gate_scaled, gate_weight_scale)
-                up_fp32 = pl.cast(up_i32, pl.FP32, mode="none")
-                up_scaled = pl.row_expand_mul(up_fp32, x_scale_tile)
-                up_weight_scale = pl.load(s3, [weight_row, inter0], [1, ACT_TILE])
-                up_fp32 = pl.col_expand_mul(up_scaled, up_weight_scale)
-                if SWIGLU_LIMIT > 0.0:
-                    gate_fp32 = pl.minimum(gate_fp32, SWIGLU_LIMIT)
-                    up_fp32 = pl.maximum(pl.minimum(up_fp32, SWIGLU_LIMIT), -SWIGLU_LIMIT)
-                sigmoid = pl.recip(pl.add(pl.exp(pl.neg(gate_fp32)), 1.0))
-                activated_chunk = pl.mul(pl.mul(gate_fp32, sigmoid), up_fp32)
-                h_valid = pl.set_validshape(activated_chunk, vector_valid_rows, ACT_TILE)
-                h_padded = pl.fillpad(h_valid, pad_value=pl.PadValue.zero)
-                h_tile_fp32 = pl.store(h_padded, [vector_row, inter0], h_tile_fp32)
-                h_abs = pl.maximum(h_padded, pl.neg(h_padded))
-                chunk_amax = pl.row_max(h_abs, reduce_tmp)
-                row_amax = pl.maximum(row_amax, pl.reshape(chunk_amax, [1, VEC_ROW_TILE]))
-            scale_max = pl.tile.full([1, VEC_ROW_TILE], dtype=pl.FP32, value=INT8_SCALE_MAX)
-            quant_scale = pl.div(scale_max, row_amax)
-            h_tile_scale_dq = pl.store(pl.recip(quant_scale), [0, vector_row], h_tile_scale_dq)
-            quant_scale_col = pl.reshape(quant_scale, [VEC_ROW_TILE, 1])
-            for k0 in pl.pipeline(0, MOE_INTER, H_QUANT_TILE, stage=2):
-                h_quant_chunk = pl.load(h_tile_fp32, [vector_row, k0], [VEC_ROW_TILE, H_QUANT_TILE])
-                h_scaled = pl.row_expand_mul(h_quant_chunk, quant_scale_col)
-                h_i32 = pl.cast(h_scaled, target_type=pl.INT32, mode="rint")
-                h_fp16 = pl.cast(h_i32, target_type=pl.FP16, mode="round")
-                quantized = pl.cast(h_fp16, target_type=pl.INT8, mode="trunc")
-                h_tile_i8 = pl.store(quantized, [vector_row, k0], h_tile_i8)
+        (h_tile_fp32, h_tile_i8, h_tile_scale_dq), w13_done = pl.spmd_submit(
+            prefill_exp_gate_up_quant, x, s1, s3, w13_tile_i32, h_tile_fp32, h_tile_i8, h_tile_scale_dq,
+            tile_row_start, weight_row, valid_rows,
+            core_num=ROW_TILE // VEC_ROW_TILE, deps=[w13_tid],
+            attrs={"arg_direction_overrides": w13_no_dep},
+        )
 
         y_i32 = pl.create_tensor([ROW_TILE, D], dtype=pl.INT32)
-        with pl.spmd(
-            D // OUTPUT_MM_TILE, name_hint="prefill_exp_w2_mm", deps=[w13_done, w2_available], allow_early_resolve=True,
-        ) as w2_tid:
-            block = pl.tile.get_block_idx()
-            d0 = block * OUTPUT_MM_TILE
-            y_acc = pl.create_tensor(w2_acc_shape, dtype=pl.INT32)
-            for k0 in pl.pipeline(0, MOE_INTER, PREFILL_INTER_K_TILE, stage=2):
-                h_w2_chunk = h_tile_i8[:, k0 : k0 + PREFILL_INTER_K_TILE]
-                if weight_from_nd:
-                    w2_chunk = w2[d0 : d0 + OUTPUT_MM_TILE, k0 : k0 + PREFILL_INTER_K_TILE]
-                else:
-                    w2_chunk = w2[weight_row : weight_row + 1, d0 : d0 + OUTPUT_MM_TILE, k0 : k0 + PREFILL_INTER_K_TILE]
-                y_acc = pl.matmul_acc(y_acc, h_w2_chunk, w2_chunk, b_trans=True, init_cond=k0 == 0)
-            if weight_from_nd:
-                y_i32[:, d0 : d0 + OUTPUT_MM_TILE] = y_acc
-            else:
-                y_i32[:, d0 : d0 + OUTPUT_MM_TILE] = pl.reshape(y_acc, [ROW_TILE, OUTPUT_MM_TILE])
+        y_i32, w2_tid = pl.spmd_submit(
+            prefill_exp_w2_mm, h_tile_i8, w2, y_i32, weight_row,
+            core_num=D // OUTPUT_MM_TILE, deps=[w13_done, w2_available], allow_early_resolve=True,
+            attrs={"arg_direction_overrides": w2_no_dep},
+        )
 
         y_tile = y[tile_row_start : tile_row_start + ROW_TILE, :]
-        with pl.spmd(
-            (ROW_TILE // VEC_ROW_TILE) * blocks_per_row,
-            name_hint="prefill_exp_w2_act",
-            # The DSL expands this optional home-bank edge at compile time.
+        y_tile, w2_act_tid = pl.spmd_submit(
+            prefill_exp_w2_act, x, s2, h_tile_scale_dq, y_i32, y_tile, tile_row_start, weight_row,
+            core_num=(ROW_TILE // VEC_ROW_TILE) * blocks_per_row,
             deps=[w2_tid, [y_free for _ in range(1) if not weight_from_nd]],
-            allow_early_resolve=False,
-        ) as w2_act_tid:
-            grid_block = pl.tile.get_block_idx()
-            vector_row = (grid_block // blocks_per_row) * VEC_ROW_TILE
-            block = grid_block % blocks_per_row
-            vector_flat_row = tile_row_start + vector_row
-            d_base = block * (W2_ACT_INNER * OUTPUT_ACT_TILE)
-            aux_bytes = pl.load(x, [vector_flat_row, D], [VEC_ROW_TILE, PACKED_AUX_BYTES])
-            scale_padded = pl.reinterpret_view(aux_bytes, pl.FP32, shape=[VEC_ROW_TILE, SCALE_PAD])
-            scale_transposed = pl.transpose(scale_padded, axis1=0, axis2=1)
-            weight_col = pl.reshape(scale_transposed[1:2, :], [VEC_ROW_TILE, 1])
-            dequant_scale = pl.load(h_tile_scale_dq, [0, vector_row], [1, VEC_ROW_TILE])
-            row_scale = pl.mul(pl.reshape(dequant_scale, [VEC_ROW_TILE, 1]), weight_col)
-            for inner in pl.pipeline(W2_ACT_INNER, stage=2):
-                d0 = d_base + inner * OUTPUT_ACT_TILE
-                y_chunk_i32 = pl.load(y_i32, [vector_row, d0], [VEC_ROW_TILE, OUTPUT_ACT_TILE])
-                y_fp32 = pl.cast(y_chunk_i32, target_type=pl.FP32, mode="none")
-                y_scaled = pl.row_expand_mul(y_fp32, row_scale)
-                output_weight_scale = pl.load(s2, [weight_row, d0], [1, OUTPUT_ACT_TILE])
-                y_fp32 = pl.col_expand_mul(y_scaled, output_weight_scale)
-                y_bf16 = pl.cast(y_fp32, pl.BF16, mode="rint")
-                y_tile = pl.store(y_bf16, [vector_row, d0], y_tile)
+            attrs={"arg_direction_overrides": w2_no_dep},
+        )
         return w2_act_tid
 
     return expert_tile
@@ -220,7 +263,7 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False, cache
     weight_width = cache_layers * width
     W13_SHAPE = [weight_width * MOE_INTER, D] if weight_from_nd else [weight_width, MOE_INTER, D]
     W2_SHAPE = [weight_width * D, MOE_INTER] if weight_from_nd else [weight_width, D, MOE_INTER]
-    W_LAYOUT = pl.ND if weight_from_nd else pl.NZ
+    W_LAYOUT = None if weight_from_nd else pl.NZ
     tile_capacity = grouped_capacity // 128 + 3
     expert_m192 = _make_moonep_expert_tile(grouped_capacity, weight_width, 192, weight_from_nd=weight_from_nd)
     expert_m128 = _make_moonep_expert_tile(grouped_capacity, weight_width, 128, weight_from_nd=weight_from_nd)
@@ -290,7 +333,7 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False, cache
                 with pl.scope():
                     done = expert_m192(
                         x_window, y_window, w1_slot, s1, w3_slot, s3, w2_slot, s2,
-                        flat_base + offset, weight_row, valid, input_ready, w2_dep, bank_free,
+                        flat_base, offset, weight_row, valid, input_ready, w2_dep, bank_free,
                     )
                     tile_done[tile] = done
             for tile in pl.parallel(main_tiles):
@@ -299,7 +342,7 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False, cache
                 with pl.scope():
                     done = expert_m128(
                         x_window, y_window, w1_slot, s1, w3_slot, s3, w2_slot, s2,
-                        flat_base + offset, weight_row, valid, input_ready, w2_dep, bank_free,
+                        flat_base, offset, weight_row, valid, input_ready, w2_dep, bank_free,
                     )
                     tile_done[tile192 + tile] = done
             for tile in pl.parallel(tail96):
@@ -308,7 +351,7 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False, cache
                 with pl.scope():
                     done = expert_m96(
                         x_window, y_window, w1_slot, s1, w3_slot, s3, w2_slot, s2,
-                        flat_base + offset, weight_row, valid, input_ready, w2_dep, bank_free,
+                        flat_base, offset, weight_row, valid, input_ready, w2_dep, bank_free,
                     )
                     tile_done[tile192 + main_tiles + tile] = done
             for tile in pl.parallel(tail64):
@@ -317,7 +360,7 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False, cache
                 with pl.scope():
                     done = expert_m64(
                         x_window, y_window, w1_slot, s1, w3_slot, s3, w2_slot, s2,
-                        flat_base + offset, weight_row, valid, input_ready, w2_dep, bank_free,
+                        flat_base, offset, weight_row, valid, input_ready, w2_dep, bank_free,
                     )
                     tile_done[tile192 + main_tiles + tail96 + tile] = done
             for tile in pl.parallel(tail32):
@@ -326,7 +369,7 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False, cache
                 with pl.scope():
                     done = expert_m32(
                         x_window, y_window, w1_slot, s1, w3_slot, s3, w2_slot, s2,
-                        flat_base + offset, weight_row, valid, input_ready, w2_dep, bank_free,
+                        flat_base, offset, weight_row, valid, input_ready, w2_dep, bank_free,
                     )
                     tile_done[tile192 + main_tiles + tail96 + tail64 + tile] = done
             for tile in pl.parallel(tail16):
@@ -335,7 +378,7 @@ def make_moonep_expert_bank(grouped_capacity, width, weight_from_nd=False, cache
                 with pl.scope():
                     done = expert_m16(
                         x_window, y_window, w1_slot, s1, w3_slot, s3, w2_slot, s2,
-                        flat_base + offset, weight_row, valid, input_ready, w2_dep, bank_free,
+                        flat_base, offset, weight_row, valid, input_ready, w2_dep, bank_free,
                     )
                     tile_done[tile192 + main_tiles + tail96 + tail64 + tail32 + tile] = done
             expert_done[expert] = pl.system.task_dummy(deps=[tile_done])
