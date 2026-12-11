@@ -12,6 +12,8 @@
 import pypto.language as pl
 import pypto.language.distributed as pld
 
+from prefill_moonep_plan import specialize_route_guards
+
 ROW_WORKERS = 48
 ROW_ALIGNMENT = 16
 
@@ -52,6 +54,7 @@ def exchange_ready(
 
 
 @pl.jit.inline(auto_scope=False)
+@specialize_route_guards
 def dispatch_token_rows(
     x_norm_i8: pl.Tensor, x_norm_scale: pl.Tensor, route_weights: pl.Tensor, locations: pl.Tensor,
     active_tokens: pl.Scalar[pl.INT32], edges: pl.Tensor,
@@ -60,6 +63,7 @@ def dispatch_token_rows(
     locations_done: pl.Scalar[pl.TASK_ID], edges_done: pl.Scalar[pl.TASK_ID],
     ranks: pl.constexpr, grouped_cap: pl.constexpr, topk: pl.constexpr, hidden: pl.constexpr, scale_pad: pl.constexpr,
     prev_x_retired: pl.Scalar[pl.TASK_ID],
+    sparse: pl.constexpr = False,
 ):
     with pl.spmd(ROW_WORKERS, name_hint="moonep_dispatch_tokens", deps=[locations_done, prev_x_retired]) as sent:
         worker = pl.tile.get_block_idx()
@@ -73,16 +77,17 @@ def dispatch_token_rows(
             aux = pl.tile.full([1, scale_pad], dtype=pl.FP32, value=0.0)
             pl.write(aux, [0, 0], x_scale)
             for k in pl.range(topk):
-                address = pl.cast(pl.read(addresses, [0, k]), pl.INDEX)
-                peer = address // grouped_cap
-                row = address % grouped_cap
-                pl.write(aux, [0, 1], pl.read(weights, [0, k]))
-                aux_bytes = pl.reinterpret_view(aux, pl.INT8, shape=[1, scale_pad * 4])
-                record = pl.tile.assemble(payload, aux_bytes, [0, hidden])
-                if peer == rank:
-                    x_window = pl.store(record, [row, 0], x_window)
-                else:
-                    pld.tile.remote_store(record, x_window, peer, [row, 0])
+                if not sparse or pl.read(addresses, [0, k]) >= 0:
+                    address = pl.cast(pl.read(addresses, [0, k]), pl.INDEX)
+                    peer = address // grouped_cap
+                    row = address % grouped_cap
+                    pl.write(aux, [0, 1], pl.read(weights, [0, k]))
+                    aux_bytes = pl.reinterpret_view(aux, pl.INT8, shape=[1, scale_pad * 4])
+                    record = pl.tile.assemble(payload, aux_bytes, [0, hidden])
+                    if peer == rank:
+                        x_window = pl.store(record, [row, 0], x_window)
+                    else:
+                        pld.tile.remote_store(record, x_window, peer, [row, 0])
     ready = exchange_ready(edges, x_signal, rank, epoch, edges_done, sent, ranks=ranks, reverse=False)
     return ready
 
@@ -106,12 +111,14 @@ def zero_tail_scales(
 
 
 @pl.jit.inline(auto_scope=False)
+@specialize_route_guards
 def combine_routed_rows(
     locations: pl.Tensor, active_tokens: pl.Scalar[pl.INT32], shared_out: pl.Tensor, ffn_out: pl.Tensor,
     y_window: pld.DistributedTensor, rank: pl.Scalar[pl.INDEX],
     y_ready: pl.Scalar[pl.TASK_ID], locations_done: pl.Scalar[pl.TASK_ID], shared_ready: pl.Scalar[pl.TASK_ID],
     capacity: pl.constexpr, grouped_cap: pl.constexpr, topk: pl.constexpr,
     hidden: pl.constexpr, column_tile: pl.constexpr = 4096,
+    sparse: pl.constexpr = False,
 ):
     pl.static_assert(column_tile > 0 and hidden % column_tile == 0)
     with pl.spmd(ROW_WORKERS, name_hint="moonep_combine_rows", deps=[y_ready, locations_done, shared_ready]) as combined:
@@ -123,14 +130,15 @@ def combine_routed_rows(
                     shared = pl.load(shared_out, [token, col], [1, column_tile])
                     total = pl.cast(shared, pl.FP32)
                     for k in pl.range(topk):
-                        address = pl.cast(pl.read(addresses, [0, k]), pl.INDEX)
-                        peer = address // grouped_cap
-                        row = address % grouped_cap
-                        if peer == rank:
-                            value = pl.load(y_window, [row, col], [1, column_tile])
-                        else:
-                            value = pld.tile.remote_load(y_window, peer, [row, col], [1, column_tile])
-                        total = pl.add(total, pl.cast(value, pl.FP32))
+                        if not sparse or pl.read(addresses, [0, k]) >= 0:
+                            address = pl.cast(pl.read(addresses, [0, k]), pl.INDEX)
+                            peer = address // grouped_cap
+                            row = address % grouped_cap
+                            if peer == rank:
+                                value = pl.load(y_window, [row, col], [1, column_tile])
+                            else:
+                                value = pld.tile.remote_load(y_window, peer, [row, col], [1, column_tile])
+                            total = pl.add(total, pl.cast(value, pl.FP32))
                     result = pl.cast(total, pl.BF16, mode="rint")
                     ffn_out = pl.store(result, [token, col], ffn_out)
             else:
@@ -327,6 +335,8 @@ def _golden(tensors):
     for src, count in enumerate((5, 3)):
         for token in range(count):
             for k, address in enumerate(tensors["locations"][src, token].tolist()):
+                if address < 0:
+                    continue
                 dst, row = divmod(address, TEST_GROUPED_CAP)
                 tensors["received_x"][dst, row] = tensors["x"][src, token]
                 tensors["received_aux"][dst, row, 0] = tensors["scales"][src, token, 0]

@@ -42,12 +42,103 @@ def _directory_width(ranks, expert_width, slots, weight_waves):
     return expert_width + (foreign + EXPERT_TILE - 1) // EXPERT_TILE * EXPERT_TILE
 
 
+def specialize_route_guards(function):
+    """Expand the compile-time sparse flag before PyPTO lowers the per-route predicate."""
+    import ast
+    import inspect
+    import linecache
+
+    definition = ast.parse(inspect.getsource(function)).body[0]
+    definition.decorator_list.clear()
+    for stmt in ast.walk(definition):
+        if not isinstance(stmt, ast.If) or not isinstance(stmt.test, ast.BoolOp):
+            continue
+        test = stmt.test
+        if isinstance(test.op, ast.Or) and len(test.values) == 2 and ast.unparse(test.values[0]) == "not sparse":
+            # The JIT folds a literal if, but retains a mixed boolean expression in dense IR.
+            guarded = ast.If(test=test.values[1], body=stmt.body, orelse=stmt.orelse)
+            stmt.test = ast.Name(id="sparse", ctx=ast.Load())
+            stmt.orelse = stmt.body
+            stmt.body = [guarded]
+    source = ast.unparse(definition) + "\n"
+    filename = f"<{function.__module__}.{function.__name__}.route_guards>"
+    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+    namespace = dict(function.__globals__)
+    exec(compile(source, filename, "exec"), namespace)
+    return namespace[function.__name__]
+
+
 @pl.jit.inline(auto_scope=False)
+def soft_route(
+    indices: pl.Tensor, weights: pl.Tensor, resident_slot: pl.Tensor, rank: pl.Scalar[pl.INDEX],
+    active_tokens: pl.Scalar[pl.INT32], layer_id: pl.Scalar[pl.INT32], prev_plan: pl.Scalar[pl.TASK_ID],
+    capacity: pl.constexpr, topk: pl.constexpr, experts_per_rank: pl.constexpr, slots: pl.constexpr,
+    eps: pl.constexpr, route_scale: pl.constexpr, hash_layers: pl.constexpr,
+):
+    """Prune remote-cold routes against the resident snapshot at wave entry."""
+    # A block spans contiguous packed rows even when topk is not DMA aligned.
+    flat_ids = pl.reshape(indices, [1, capacity * topk])
+    flat_weights = pl.reshape(weights, [1, capacity * topk])
+    if layer_id >= hash_layers:
+        with pl.spmd((capacity + TOKEN_TILE - 1) // TOKEN_TILE, name_hint="moonep_soft_route", deps=[prev_plan]):
+            start = pl.tile.get_block_idx() * TOKEN_TILE
+            live = pl.max(0, pl.min(TOKEN_TILE, pl.cast(active_tokens, pl.INDEX) - start))
+            if live > 0:
+                block_ids = pl.load(flat_ids, [0, start * topk], [1, TOKEN_TILE * topk], valid_shape=[1, live * topk])
+                block_weights = pl.load(flat_weights, [0, start * topk], [1, TOKEN_TILE * topk], valid_shape=[1, live * topk])
+                hot_ids = pl.load(resident_slot, [rank, 0], [1, (slots + 7) // 8 * 8], valid_shape=[1, slots])
+                for token in pl.range(live):
+                    base = token * topk
+                    total = pl.const(0.0, pl.FP32)
+                    best = pl.const(0, pl.INDEX)
+                    best_weight = pl.read(block_weights, [0, base])
+                    for k in pl.range(topk):
+                        weight = pl.read(block_weights, [0, base + k])
+                        total = total + weight
+                        if weight > best_weight:
+                            best = k
+                            best_weight = weight
+                    if total > 0.0:
+                        best_id = pl.read(block_ids, [0, base + best])
+                        cutoff = eps * total
+                        surviving_mass = pl.const(0.0, pl.FP32)
+                        pruned = pl.const(0, pl.INT32)
+                        for k in pl.range(topk):
+                            expert = pl.read(block_ids, [0, base + k])
+                            weight = pl.read(block_weights, [0, base + k])
+                            hot = expert // experts_per_rank == pl.cast(rank, pl.INT32)
+                            for slot in pl.range(slots):
+                                hot = hot or pl.read(hot_ids, [0, slot]) == expert
+                            if not hot and weight < cutoff:
+                                pl.write(block_ids, [0, base + k], pl.const(-1, pl.INT32))
+                                pl.write(block_weights, [0, base + k], pl.const(0.0, pl.FP32))
+                                pruned = pruned + pl.const(1, pl.INT32)
+                            else:
+                                surviving_mass = surviving_mass + weight
+                        if pruned > 0:
+                            if surviving_mass == 0.0:
+                                pl.write(block_ids, [0, base + best], best_id)
+                                pl.write(block_weights, [0, base + best], best_weight)
+                                surviving_mass = best_weight
+                            for k in pl.range(topk):
+                                if pl.read(block_ids, [0, base + k]) >= 0:
+                                    kept = pl.read(block_weights, [0, base + k])
+                                    pl.write(block_weights, [0, base + k], (kept / surviving_mass) * route_scale)
+                block_ids = pl.set_validshape(block_ids, 1, live * topk)
+                block_weights = pl.set_validshape(block_weights, 1, live * topk)
+                flat_ids = pl.store(block_ids, [0, start * topk], flat_ids)
+                flat_weights = pl.store(block_weights, [0, start * topk], flat_weights)
+    return indices, weights
+
+
+@pl.jit.inline(auto_scope=False)
+@specialize_route_guards
 def exchange_route_histogram(
     indices: pl.Tensor, active_tokens: pl.Scalar[pl.INT32], hist: pld.DistributedTensor, hist_ready: pld.DistributedTensor,
     rank: pl.Scalar[pl.INDEX], epoch: pl.Scalar[pl.INT32],
     ranks: pl.constexpr, capacity: pl.constexpr, expert_width: pl.constexpr, topk: pl.constexpr,
     hist_base: pl.Scalar[pl.INDEX], hist_free: pl.Scalar[pl.TASK_ID],
+    sparse: pl.constexpr = False,
 ):
     """Exchange one histogram page and return the block-local route ordinals and prefixes."""
     blocks = (capacity + TOKEN_TILE - 1) // TOKEN_TILE
@@ -65,10 +156,11 @@ def exchange_route_histogram(
         if hist_routes > 0:
             hist_ids = pl.load(indices, [hist_start, 0], [TOKEN_TILE, INDEX_WIDTH], valid_shape=[hist_live, topk])
             for hist_route in pl.range(hist_routes):
-                hist_expert = pl.cast(pl.read(hist_ids, [hist_route // topk, hist_route % topk]), pl.INDEX)
-                hist_previous = pl.read(hist_histogram, [0, hist_expert])
-                pl.write(hist_ordinals, [0, hist_route], hist_previous)
-                pl.write(hist_histogram, [0, hist_expert], hist_previous + pl.const(1, pl.INT32))
+                if not sparse or pl.read(hist_ids, [hist_route // topk, hist_route % topk]) >= 0:
+                    hist_expert = pl.cast(pl.read(hist_ids, [hist_route // topk, hist_route % topk]), pl.INDEX)
+                    hist_previous = pl.read(hist_histogram, [0, hist_expert])
+                    pl.write(hist_ordinals, [0, hist_route], hist_previous)
+                    pl.write(hist_histogram, [0, hist_expert], hist_previous + pl.const(1, pl.INT32))
         local_hist = pl.store(hist_histogram, [hist_block, 0], local_hist)
         block_ordinals = pl.store(hist_ordinals, [hist_block, 0], block_ordinals)
 
@@ -659,6 +751,7 @@ def plan_routes(
     arrival_rows: pl.constexpr, hist_base: pl.Scalar[pl.INDEX], prev_plan_done: pl.Scalar[pl.TASK_ID],
     resident_table: pld.DistributedTensor, layer_row_base: pl.Scalar[pl.INDEX],
     persist_slots: pl.constexpr = False, enable_relay: pl.constexpr = False, max_cold_per_wave: pl.constexpr = 0,
+    sparse: pl.constexpr = False,
 ):
     """Choose the Home-only or borrowed layout and encode source route destinations."""
     plan_flags = pl.create_tensor([1, INDEX_WIDTH], dtype=pl.INT32)
@@ -685,7 +778,7 @@ def plan_routes(
         identity_locations = _route_locations(
             indices, active_tokens, block_ordinals, block_prefix, bases, destinations, identity_prior,
             prefix_done, identity_ready, identity_ready, rank, ranks, capacity, experts_per_rank, topk,
-            expert_width, grouped_cap, True, "moonep_identity_locations",
+            expert_width, grouped_cap, True, "moonep_identity_locations", sparse,
         )
         layout_tids[0] = identity_ready
         edge_tids[0] = identity_ready
@@ -699,7 +792,7 @@ def plan_routes(
         borrowed_locations = _route_locations(
             indices, active_tokens, block_ordinals, block_prefix, bases, destinations, lookup,
             prefix_done, borrowed_layout, borrowed_edges, rank, ranks, capacity, experts_per_rank, topk,
-            expert_width, grouped_cap, False, "moonep_route_locations",
+            expert_width, grouped_cap, False, "moonep_route_locations", sparse,
         )
         layout_tids[0] = borrowed_layout
         edge_tids[0] = borrowed_edges
@@ -884,6 +977,7 @@ def _borrowed_layout(
 
 
 @pl.jit.inline(auto_scope=False)
+@specialize_route_guards
 def _route_locations(
     indices: pl.Tensor, active_tokens: pl.Scalar[pl.INT32],
     block_ordinals: pl.Tensor, block_prefix: pl.Tensor, bases: pl.Tensor, destinations: pl.Tensor, lookup: pl.Tensor,
@@ -891,6 +985,7 @@ def _route_locations(
     rank: pl.Scalar[pl.INDEX], ranks: pl.constexpr, capacity: pl.constexpr, experts_per_rank: pl.constexpr,
     topk: pl.constexpr, expert_width: pl.constexpr, grouped_cap: pl.constexpr, identity: pl.constexpr,
     name_hint: pl.constexpr,
+    sparse: pl.constexpr = False,
 ):
     blocks = (capacity + TOKEN_TILE - 1) // TOKEN_TILE
     with pl.spmd(blocks, name_hint=name_hint, deps=[prefix_done, layout_done, lookup_done]) as locations_done:
@@ -909,41 +1004,43 @@ def _route_locations(
                     local_prefix = pl.load(block_prefix, [loc_block, 0], [1, expert_width])
                     loc_prior = pl.add(loc_prior, local_prefix)
                 for route in pl.range(loc_live * topk):
-                    expert = pl.cast(pl.read(loc_ids, [route // topk, route % topk]), pl.INDEX)
-                    owner = expert // experts_per_rank
-                    ordinal = pl.read(loc_ordinals, [0, route]) + pl.read(loc_prior, [0, expert])
-                    row = pl.read(loc_bases_all, [owner, expert]) + ordinal
-                    address = pl.cast(owner * grouped_cap + row, pl.INT32)
-                    pl.write(loc_locations, [route // topk, route % topk], address)
+                    if not sparse or pl.read(loc_ids, [route // topk, route % topk]) >= 0:
+                        expert = pl.cast(pl.read(loc_ids, [route // topk, route % topk]), pl.INDEX)
+                        owner = expert // experts_per_rank
+                        ordinal = pl.read(loc_ordinals, [0, route]) + pl.read(loc_prior, [0, expert])
+                        row = pl.read(loc_bases_all, [owner, expert]) + ordinal
+                        address = pl.cast(owner * grouped_cap + row, pl.INT32)
+                        pl.write(loc_locations, [route // topk, route % topk], address)
             else:
                 loc_prior = pl.load(block_prefix, [loc_block, 0], [1, expert_width])
                 directory = pl.load(lookup, [0, 0], [7, lookup.shape[1]])
                 for loc_route in pl.range(loc_live * topk):
-                    e = pl.cast(pl.read(loc_ids, [loc_route // topk, loc_route % topk]), pl.INDEX)
-                    local_ord = pl.read(loc_ordinals, [0, loc_route]) + pl.read(loc_prior, [0, e])
-                    count = pl.read(directory, [0, e])
-                    prior = pl.read(directory, [1, e])
-                    dst = e // experts_per_rank
-                    offset = prior + local_ord
-                    if count >= 0:
-                        keep = pl.read(directory, [2, e])
-                        if local_ord < keep:
-                            dst = rank
-                            offset = local_ord
-                        else:
-                            rem_ord = prior + local_ord - keep
-                            first = pl.cast(pl.read(directory, [3, e]), pl.INDEX)
-                            lower = pl.const(0, pl.INT32)
-                            for segment in pl.range(pl.cast(count, pl.INDEX)):
-                                i = first + segment
-                                upper = pl.read(directory, [5, i])
-                                if lower <= rem_ord and rem_ord < upper:
-                                    dst = pl.cast(pl.read(directory, [4, i]), pl.INDEX)
-                                    offset = rem_ord + pl.read(directory, [6, i])
-                                lower = upper
-                    row_at_dst = pl.read(loc_bases_all, [dst, e]) + offset
-                    encoded = pl.cast(dst * grouped_cap + row_at_dst, pl.INT32)
-                    pl.write(loc_locations, [loc_route // topk, loc_route % topk], encoded)
+                    if not sparse or pl.read(loc_ids, [loc_route // topk, loc_route % topk]) >= 0:
+                        e = pl.cast(pl.read(loc_ids, [loc_route // topk, loc_route % topk]), pl.INDEX)
+                        local_ord = pl.read(loc_ordinals, [0, loc_route]) + pl.read(loc_prior, [0, e])
+                        count = pl.read(directory, [0, e])
+                        prior = pl.read(directory, [1, e])
+                        dst = e // experts_per_rank
+                        offset = prior + local_ord
+                        if count >= 0:
+                            keep = pl.read(directory, [2, e])
+                            if local_ord < keep:
+                                dst = rank
+                                offset = local_ord
+                            else:
+                                rem_ord = prior + local_ord - keep
+                                first = pl.cast(pl.read(directory, [3, e]), pl.INDEX)
+                                lower = pl.const(0, pl.INT32)
+                                for segment in pl.range(pl.cast(count, pl.INDEX)):
+                                    i = first + segment
+                                    upper = pl.read(directory, [5, i])
+                                    if lower <= rem_ord and rem_ord < upper:
+                                        dst = pl.cast(pl.read(directory, [4, i]), pl.INDEX)
+                                        offset = rem_ord + pl.read(directory, [6, i])
+                                    lower = upper
+                        row_at_dst = pl.read(loc_bases_all, [dst, e]) + offset
+                        encoded = pl.cast(dst * grouped_cap + row_at_dst, pl.INT32)
+                        pl.write(loc_locations, [loc_route // topk, loc_route % topk], encoded)
         loc_valid_locations = pl.set_validshape(loc_locations, loc_valid, INDEX_WIDTH)
         destinations = pl.store(loc_valid_locations, [loc_start, 0], destinations)
     return locations_done
@@ -1273,7 +1370,8 @@ def _golden(tensors, experts_per_rank, slots, min_copy_rows, case, max_donor_fan
     for src, active in enumerate(counts):
         for token, choices in enumerate(indices[src, :active].tolist()):
             for k, expert in enumerate(choices):
-                routes[expert][src].append(token * INDEX_WIDTH + k)
+                if expert >= 0:
+                    routes[expert][src].append(token * INDEX_WIDTH + k)
     hist = torch.tensor([[len(group[src]) for group in routes] for src in range(ranks)], dtype=torch.int32)
     if resident_slot is None:
         resident_slot = torch.full((ranks, slots), -1, dtype=torch.int32)

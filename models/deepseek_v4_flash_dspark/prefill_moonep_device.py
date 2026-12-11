@@ -27,9 +27,10 @@ from moe import (
     PREFILL_W2_ACT_INNER, INT64_PER_CACHE_LINE, PREFILL_INPUT_ID_TILE, PREFILL_LOCAL_T_DYN,
     SWIGLU_LIMIT, _hc_pre_prefill, expert_shared, gate, hc_post, hc_pre,
 )
+from gate import N_HASH_LAYERS, ROUTE_SCALE
 from prefill_moonep_plan import (
     INDEX_WIDTH, SIGNAL_WIDTH, create_resident_slots, exchange_route_histogram, grouped_capacity,
-    load_resident_slots, plan_routes,
+    load_resident_slots, plan_routes, soft_route,
 )
 from prefill_moonep_transport import (
     combine_routed_rows, dispatch_token_rows, exchange_ready, retire_transport, zero_tail_scales,
@@ -417,7 +418,7 @@ def make_bank_groups(
 
 def make_moonep_prefill_tile(
     capacity, ranks, experts_per_rank, slots=4, workers_per_slot=4, min_copy_rows=0, max_donor_fanout=2, weight_waves=1,
-    arrival_rows=0, persist_slots=False, enable_relay=False, max_cold_per_wave=0,
+    arrival_rows=0, persist_slots=False, enable_relay=False, max_cold_per_wave=0, soft_eps=0.0,
 ):
     """Specialize both physical expert banks and the direct-address receive windows."""
     if capacity <= 0 or capacity % T:
@@ -430,6 +431,11 @@ def make_moonep_prefill_tile(
         raise ValueError("weight_waves must be positive")
     if arrival_rows < 0:
         raise ValueError("arrival_rows must be nonnegative")
+    if not 0.0 <= soft_eps <= 1.0:
+        raise ValueError("soft_eps must be finite and in [0, 1]")
+    sparse = soft_eps > 0.0
+    # PyPTO collects referenced inline functions before folding the factory predicate.
+    apply_soft_route = soft_route if sparse else None
     grouped_cap = grouped_capacity(ranks, capacity, experts_per_rank, TOPK, min_copy_rows)
     borrowing_enabled = min_copy_rows <= ranks * capacity * TOPK and min_copy_rows < 99999
     use_persist = bool(persist_slots and borrowing_enabled)
@@ -525,10 +531,15 @@ def make_moonep_prefill_tile(
                  tid2eid, input_ids[start:start + T], x_norm_i8[start:start + T], x_norm_scale[start:start + T],
                  indices[start:start + T], route_weights[start:start + T])
 
+        if sparse:
+            indices, route_weights = apply_soft_route(
+                indices, route_weights, resident_slot, rank, active_tokens, layer_id, prev_plan,
+                capacity, TOPK, experts_per_rank, slots, soft_eps, ROUTE_SCALE, N_HASH_LAYERS,
+            )
         hist_base = pl.cast(epoch % 2, pl.INDEX) * ranks
         ordinals, prefix, prefix_done, hist_done = exchange_route_histogram(
             indices, active_tokens, hist, hist_signal, rank, epoch, ranks, capacity, expert_width, TOPK,
-            hist_base, hist_free,
+            hist_base, hist_free, sparse,
         )
 
         shared_out = pl.create_tensor([capacity, D], dtype=pl.BF16)
@@ -555,11 +566,12 @@ def make_moonep_prefill_tile(
             prefix_done, hist_done, rank, ranks, capacity, experts_per_rank, TOPK, slots, expert_width,
             owner_width, weight_waves * slot_width, grouped_cap, min_copy_rows, home_groups, False, max_donor_fanout,
             resident_slot, resident_score, slot_transfer, weight_waves, slot_schedule, arrival_rows, hist_base, prev_plan,
-            resident_table, layer_row_base, use_persist, use_relay, max_cold_per_wave,
+            resident_table, layer_row_base, use_persist, use_relay, max_cold_per_wave, sparse,
         )
         dispatched = dispatch_token_rows(
             x_norm_i8, x_norm_scale, route_weights, locations, active_tokens, edges, x_window,
             x_signal, rank, epoch, locations_ready, edges_ready, ranks, grouped_cap, TOPK, D, SCALE_PAD, prev_x_retired,
+            sparse,
         )
 
         home_tids = pl.array.create(1, pl.TASK_ID)
@@ -679,7 +691,7 @@ def make_moonep_prefill_tile(
         y_ready = exchange_ready(edges, y_signal, rank, epoch, edges_ready, all_y_written, ranks, True)
         ffn_out, combined_done = combine_routed_rows(
             locations, active_tokens, shared_out, ffn_out, y_window, rank, y_ready, locations_ready, shared_ready,
-            capacity, grouped_cap, TOPK, D, 4096,
+            capacity, grouped_cap, TOPK, D, 4096, sparse,
         )
         all_published = push_done[0]
         last_reuse = reuse[0]
@@ -694,12 +706,13 @@ def make_moonep_prefill_tile(
 
 def make_prefill_moonep_local(
     capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weight_waves=1,
-    arrival_rows=0, persist_slots=False, enable_relay=False, max_cold_per_wave=0,
+    arrival_rows=0, persist_slots=False, enable_relay=False, max_cold_per_wave=0, soft_eps=0.0,
 ):
     """Specialize the MoonEP layer for one local prefill wave capacity."""
     prefill_moonep_tile = make_moonep_prefill_tile(
         capacity, ranks, experts_per_rank, slots, workers_per_slot, min_copy_rows, max_donor_fanout, weight_waves,
         arrival_rows, persist_slots=persist_slots, enable_relay=enable_relay, max_cold_per_wave=max_cold_per_wave,
+        soft_eps=soft_eps,
     )
     borrowing_enabled = min_copy_rows <= ranks * capacity * TOPK and min_copy_rows < 99999
     use_persist = bool(persist_slots and borrowing_enabled)
@@ -926,12 +939,14 @@ def clear_moonep_signals(
     return cleared_tid
 
 
-def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weight_waves=1, arrival_rows=0):
+def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weight_waves=1, arrival_rows=0,
+                soft_eps=0.0):
     ranks = N_RANKS
     expert_width = (N_EXPERTS_GLOBAL + 15) // 16 * 16
     grouped_cap = grouped_capacity(ranks, T, N_LOCAL, TOPK, min_copy_rows)
     tile = make_moonep_prefill_tile(
         T, ranks, N_LOCAL, slots, workers_per_slot, min_copy_rows, max_donor_fanout, weight_waves, arrival_rows,
+        soft_eps=soft_eps,
     )
 
     @pl.jit
@@ -1079,6 +1094,119 @@ def _make_layer(slots, workers_per_slot, min_copy_rows, max_donor_fanout=2, weig
     return l3_moonep_layer
 
 
+def golden_soft_route(indices, weights, resident_slot, rank, active_tokens, layer_id, soft_eps):
+    """Apply the scored-layer policy in place to one source's active gate rows."""
+    import torch
+
+    if soft_eps == 0.0 or layer_id < N_HASH_LAYERS or active_tokens == 0:
+        return
+    ids = indices[:active_tokens]
+    w = weights[:active_tokens]
+    hot = (ids // N_LOCAL == rank) | torch.isin(ids, resident_slot[rank])
+    # Match the device's left-to-right FP32 sums, including at the strict threshold.
+    total = torch.zeros_like(w[:, 0])
+    for column in w.unbind(1):
+        total += column
+    drop = ~hot & (w < soft_eps * total[:, None]) & (total[:, None] > 0)
+    changed = drop.any(dim=1)
+    kept = w.masked_fill(drop, 0.0)
+    mass = torch.zeros_like(total)
+    for column in kept.unbind(1):
+        mass += column
+    restore = (changed & (mass == 0)).nonzero(as_tuple=True)[0]
+    best = w[restore].argmax(dim=1)
+    drop[restore, best] = False
+    mass[restore] = w[restore, best]
+    kept[restore, best] = mass[restore]
+    ids.masked_fill_(drop, -1)
+    w[changed] = (kept[changed] / mass[changed, None]) * ROUTE_SCALE
+
+
+def _golden_routed_rows(tensors, indices, weights, x_i8, scales, active):
+    """Evaluate surviving assignments on their home weights and scatter by original top-k position."""
+    import torch
+    from expert_routed import golden_expert_routed
+    from moe import RECV_MAX
+
+    rows = torch.empty((N_RANKS, T, TOPK, D), dtype=torch.bfloat16)
+    for dst in range(N_RANKS):
+        shape = (N_LOCAL, RECV_MAX)
+        recv_x = torch.zeros((*shape, D), dtype=torch.int8)
+        recv_scale = torch.zeros(shape)
+        recv_weight = torch.zeros(shape)
+        counts = torch.zeros((N_LOCAL, 1), dtype=torch.int32)
+        positions = []
+        for expert in range(N_LOCAL):
+            # Matching a real expert ID excludes every -1, even on rank zero.
+            src, token, k = (indices[:, :active] == dst * N_LOCAL + expert).nonzero(as_tuple=True)
+            count = src.numel()
+            counts[expert, 0] = count
+            recv_x[expert, :count] = x_i8[src, token]
+            recv_scale[expert, :count] = scales[src, token, 0]
+            recv_weight[expert, :count] = weights[src, token, k]
+            positions.append((src, token, k))
+        recv_y = torch.zeros_like(recv_x, dtype=torch.bfloat16)
+        golden_expert_routed({
+            **{name: tensor[dst] for name, tensor in tensors.items() if name.startswith("routed_")},
+            "recv_x": recv_x, "recv_scale_dq": recv_scale, "recv_weights": recv_weight,
+            "recv_expert_count": counts, "recv_y": recv_y,
+        })
+        for expert, (src, token, k) in enumerate(positions):
+            rows[src, token, k] = recv_y[expert, :src.numel()]
+    return rows
+
+
+def golden_moonep_prefill(tensors, soft_eps, slots):
+    """Replay standalone rounds with the same fresh resident snapshot as moonep_layer."""
+    import torch
+    from expert_shared import golden_expert_shared
+    from gate import golden_gate_core
+    from hc_post import golden_hc_post
+    from hc_pre import golden_hc_pre
+    from moe import golden_moe_rounds
+
+    layer = int(tensors["layer_id"])
+    if soft_eps == 0.0 or layer < N_HASH_LAYERS:
+        return golden_moe_rounds(tensors)
+    active = int(tensors["num_tokens"])
+    resident = torch.full((N_RANKS, slots), -1, dtype=torch.int32)
+    for round_id, residual in enumerate(tensors["x_hc"]):
+        post = torch.empty((N_RANKS, T, HC_MULT))
+        comb = torch.empty((N_RANKS, T, HC_MULT * HC_MULT))
+        x_i8 = torch.empty((N_RANKS, T, D), dtype=torch.int8)
+        scales = torch.empty((N_RANKS, T, 1))
+        indices = torch.empty((N_RANKS, T, TOPK), dtype=torch.int32)
+        weights = torch.empty_like(indices, dtype=torch.float32)
+        for rank in range(N_RANKS):
+            mixed = torch.empty((T, D), dtype=torch.bfloat16)
+            golden_hc_pre({
+                "x": residual[rank], "hc_fn": tensors["hc_ffn_fn"][rank], "hc_scale": tensors["hc_ffn_scale"][rank],
+                "hc_base": tensors["hc_ffn_base"][rank], "x_mixed": mixed, "post": post[rank], "comb": comb[rank],
+            })
+            golden_gate_core({
+                **{name: tensors[name][rank] for name in ("norm_w", "gate_w", "gate_bias", "tid2eid")},
+                "x_mixed": mixed, "layer_id": layer, "num_tokens": active,
+                "input_ids": tensors["input_ids"][round_id, rank], "x_norm_i8": x_i8[rank],
+                "x_norm_scale": scales[rank], "indices": indices[rank], "weights": weights[rank],
+            })
+            golden_soft_route(indices[rank], weights[rank], resident, rank, active, layer, soft_eps)
+        rows = _golden_routed_rows(tensors, indices, weights, x_i8, scales, active)
+        for rank in range(N_RANKS):
+            shared = torch.empty((T, D), dtype=torch.bfloat16)
+            golden_expert_shared({
+                **{name: tensor[rank] for name, tensor in tensors.items() if name.startswith("shared_")},
+                "x_local_i8": x_i8[rank], "x_local_scale_dq": scales[rank], "num_tokens": active, "sh": shared,
+            })
+            combined = shared.float()
+            for k in range(TOPK):
+                tokens = (indices[rank, :active, k] >= 0).nonzero(as_tuple=True)[0]
+                combined[tokens] += rows[rank, tokens, k].float()
+            golden_hc_post({
+                "x": combined.bfloat16(), "residual": residual[rank], "post": post[rank], "comb": comb[rank],
+                "y": tensors["x_next"][round_id, rank],
+            })
+
+
 def build_moonep_specs(layer_id, num_tokens, routing):
     """Build the native single-layer fixture with the requested expert load."""
     import torch
@@ -1102,7 +1230,7 @@ def build_moonep_specs(layer_id, num_tokens, routing):
         if num_tokens:
             routes[:num_tokens] = torch.tensor(moe._profile_routes(num_tokens))
         routes = routes.expand(rounds, ranks, -1, -1)
-    elif routing == "skewed":
+    elif routing in ("skewed", "skewed-tail"):
         # The nearest 60% of tokens use all four hot experts on rank zero.
         hot = (3 * num_tokens + 2) // 5
         cold_start = token * topk - 4 * token.clamp(max=hot)
@@ -1130,14 +1258,21 @@ def build_moonep_specs(layer_id, num_tokens, routing):
 
         def scored_inputs():
             x = init_x()
-            scores = torch.full((*routes.shape[:-1], experts), -0.5)
-            levels = (1.75 - 0.125 * choice.float()).expand_as(routes)
-            scores.scatter_(-1, routes, levels)
+            levels = 1.75 - 0.125 * choice.float()
+            background = -0.5
+            if routing == "skewed-tail":
+                # Keep the sixth expert in the top six, with a small positive mixture weight.
+                levels[-1] = -5.0
+                background = -9.0
+            scores = torch.full((*routes.shape[:-1], experts), background)
+            scores.scatter_(-1, routes, levels.expand_as(routes))
             x[..., :experts] = scores.unsqueeze(-2)
             return x
 
         def diagonal_gate():
             gate = torch.eye(experts, moe.D)
+            if routing == "skewed-tail":
+                gate *= 2.0
             return gate.expand(ranks, -1, -1).contiguous()
 
         named["x_hc"].init_value = scored_inputs
@@ -1149,11 +1284,12 @@ def build_moonep_specs(layer_id, num_tokens, routing):
 def main():
     import argparse
     import os
+    from functools import partial
     from statistics import median
 
     import torch
     from golden import ScalarSpec, ratio_reldiff, run
-    from moe import MOE_RING_HEAP, golden_moe_rounds
+    from moe import MOE_RING_HEAP
     from pypto.ir import DistributedConfig
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1164,7 +1300,10 @@ def main():
     parser.add_argument("--layer-id", type=int, choices=range(43), default=0)
     parser.add_argument("--token-capacity", type=int, default=T, help="per-rank slab size (default 512)")
     parser.add_argument("--num-tokens", type=int, default=T)
-    parser.add_argument("--routing", choices=("uniform", "balanced", "real", "skewed"), default="uniform")
+    parser.add_argument("--routing", choices=("uniform", "balanced", "real", "skewed", "skewed-tail"), default="uniform")
+    parser.add_argument("--moonep-soft-route-eps", "--soft-route-eps", dest="soft_eps", type=float,
+                        default=os.environ.get("PYPTO_DSPARK_MOONEP_SOFT_ROUTE_EPS", "0.0"),
+                        help="prune remote, uncached routes below this fraction of a scored token's total weight")
     parser.add_argument("--min-copy-rows", type=int, default=0)
     parser.add_argument("--moonep-arrival-rows", "--arrival-rows", dest="arrival_rows", type=int,
                         default=os.environ.get("PYPTO_DSPARK_MOONEP_ARRIVAL_ROWS", "0"),
@@ -1177,6 +1316,8 @@ def main():
     parser.add_argument("--sim", action="store_true")
     parser.add_argument("--bench-rounds", type=int, default=0)
     args = parser.parse_args()
+    if not 0.0 <= args.soft_eps <= 1.0:
+        parser.error("--soft-route-eps must be finite and in [0, 1]")
     try:
         devices = [int(value) for value in args.device.split(",")]
     except ValueError:
@@ -1194,8 +1335,9 @@ def main():
     specs.append(ScalarSpec("epoch_base", torch.int32, 1, compile_runtime=True, benchmark_step=MOE_ROUNDS))
     result = run(
         fn=_make_layer(args.slots, args.workers_per_slot, args.min_copy_rows,
-                       args.max_donor_fanout, args.weight_waves, args.arrival_rows),
-        specs=specs, golden_fn=golden_moe_rounds, compile_only=args.compile_only,
+                       args.max_donor_fanout, args.weight_waves, args.arrival_rows, soft_eps=args.soft_eps),
+        specs=specs, golden_fn=partial(golden_moonep_prefill, soft_eps=args.soft_eps, slots=args.slots),
+        compile_only=args.compile_only,
         compare_fn={"x_next": ratio_reldiff(diff_thd=3e-3, pct_thd=0.05)},
         config=dict(backend_type=args.platform, execution_mode=args.sim, ring_heap=MOE_RING_HEAP,
                     distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0)),

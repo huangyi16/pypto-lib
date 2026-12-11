@@ -134,6 +134,9 @@ def _add_prefill_ep_options(parser):
                         default=env.get("PYPTO_DSPARK_PREFILL_EP_BACKEND", "native"))
     parser.add_argument("--moonep-wave-capacity", type=int, default=env.get("PYPTO_DSPARK_MOONEP_WAVE_CAPACITY", "0"),
                         help=f"tokens per MoonEP wave (0 uses {PREFILL_MOE_T_TILE}, otherwise a positive multiple of {T})")
+    parser.add_argument("--moonep-soft-route-eps", type=float,
+                        default=env.get("PYPTO_DSPARK_MOONEP_SOFT_ROUTE_EPS", "0.0"),
+                        help="prune remote, uncached routes below this fraction of a scored token's total weight")
     parser.add_argument("--moonep-min-copy-rows", type=int,
                         default=env.get("PYPTO_DSPARK_MOONEP_MIN_COPY_ROWS", "512"))
     parser.add_argument("--moonep-arrival-rows", type=int, default=env.get("PYPTO_DSPARK_MOONEP_ARRIVAL_ROWS", "0"),
@@ -159,6 +162,8 @@ def _add_prefill_ep_options(parser):
 _ep_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
 _add_prefill_ep_options(_ep_parser)
 _ep_options, _ = _ep_parser.parse_known_args()
+if not 0.0 <= _ep_options.moonep_soft_route_eps <= 1.0:
+    _ep_parser.error("--moonep-soft-route-eps must be finite and in [0, 1]")
 PREFILL_EP_BACKEND = _ep_options.prefill_ep_backend
 if PREFILL_EP_BACKEND not in ("native", "moonep"):
     raise ValueError(f"Unknown prefill EP backend {PREFILL_EP_BACKEND!r}")
@@ -176,7 +181,7 @@ if PREFILL_EP_BACKEND == "moonep":
         _ep_options.moonep_max_donor_fanout, _ep_options.moonep_weight_waves, _ep_options.moonep_arrival_rows,
         persist_slots=bool(_ep_options.moonep_persistent_slots),
         enable_relay=bool(_ep_options.moonep_relay),
-        max_cold_per_wave=_ep_options.moonep_max_cold_per_wave,
+        max_cold_per_wave=_ep_options.moonep_max_cold_per_wave, soft_eps=_ep_options.moonep_soft_route_eps,
     )
 
 
