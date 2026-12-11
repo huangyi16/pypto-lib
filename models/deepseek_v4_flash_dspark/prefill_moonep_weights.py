@@ -98,12 +98,16 @@ def push_projection_from_slot(
     workers_per_slot: pl.constexpr, chunk_rows: pl.constexpr,
 ):
     """Relay one cached NZ slot and its scales to a peer (Multi-Owner Relay)."""
-    copied = _push_slot_stripes(
-        payload_slots, scale_slots, peer, src_slot, cold_slot, slot_base, reuse_ready,
-        payload_rows, payload_cols, scale_cols, workers_per_slot,
-        chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols,
-    )
-    return copied
+    # The relay reads local slots and writes only the peer's slots. The reuse fence orders both.
+    relay_done = pl.array.create(1, pl.TASK_ID)
+    with pl.manual_scope():
+        copied = _push_slot_stripes(
+            payload_slots, scale_slots, peer, src_slot, cold_slot, slot_base, reuse_ready,
+            payload_rows, payload_cols, scale_cols, workers_per_slot,
+            chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols,
+        )
+        relay_done[0] = copied
+    return relay_done[0]
 
 
 @pl.jit.inline(auto_scope=False)
@@ -138,42 +142,6 @@ def _push_slot_stripes(
                     chunk_rows=1, chunk_cols=scale_cols,
                 )
     return copied
-
-
-@pl.jit.inline(auto_scope=False)
-def stage_slot_projection(
-    slot_src: pld.DistributedTensor, local_dst: pl.Tensor,
-    cold_slot: pl.Scalar[pl.INDEX], slot_base: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
-    payload_rows: pl.constexpr, payload_cols: pl.constexpr,
-    stage_workers: pl.constexpr = 8, chunk_rows: pl.constexpr = 16,
-) -> pl.Scalar[pl.TASK_ID]:
-    """Stage one received or persistent payload into its local per-layer NZ slot."""
-    staged = _stage_stripes(
-        slot_src, local_dst, cold_slot, slot_base, ready, payload_rows, payload_cols, stage_workers,
-        chunk_rows if chunk_rows * payload_cols <= 65536 else 65536 // payload_cols,
-    )
-    return staged
-
-
-@pl.jit.inline(auto_scope=False)
-def _stage_stripes(
-    slot_src: pld.DistributedTensor, local_dst: pl.Tensor,
-    cold_slot: pl.Scalar[pl.INDEX], slot_base: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID],
-    payload_rows: pl.constexpr, payload_cols: pl.constexpr,
-    stage_workers: pl.constexpr, chunk_rows: pl.constexpr,
-) -> pl.Scalar[pl.TASK_ID]:
-    pl.static_assert(payload_rows % (stage_workers * chunk_rows) == 0)
-    stripe = payload_rows // stage_workers
-    src_slot_idx = slot_base + cold_slot
-    with pl.spmd(stage_workers, name_hint="moonep_stage_slot_nz", deps=[ready]) as staged:
-        worker = pl.tile.get_block_idx()
-        dst_base = worker * stripe
-        src_base = src_slot_idx * payload_rows + dst_base
-        for r0 in pl.pipeline(0, stripe, chunk_rows, stage=2):
-            tile = pl.load(slot_src, [src_base + r0, 0], [chunk_rows, payload_cols])
-            tile3d = pl.tile.reshape(tile, [1, chunk_rows, payload_cols])
-            local_dst = pl.store(tile3d, [cold_slot, dst_base + r0, 0], local_dst)
-    return staged
 
 
 @pl.jit.inline(auto_scope=False)

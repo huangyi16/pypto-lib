@@ -531,7 +531,7 @@ def moonep_plan_borrow(
                 assignments = pl.tile.full([ranks * ranks, owner_width], dtype=pl.INT32, value=0)
                 table = pl.tile.full([ranks, slot_table_width], dtype=pl.INT32, value=-1)
                 transfers = pl.tile.full([ranks, slot_table_width], dtype=pl.INT32, value=0)
-                # Columns 0..2 hold the cold donor, physical cold slot, and any occupied slot in the wave.
+                # Each schedule entry records the donor, cold slot, work flag, and relay source slot.
                 schedule = pl.tile.full([ranks * weight_waves, INDEX_WIDTH], dtype=pl.INT32, value=-1)
                 for dst in pl.range(ranks):
                     for local in pl.range(experts_per_rank):
@@ -562,22 +562,18 @@ def moonep_plan_borrow(
                                 if pl.read(foreign_rows, [dst, pl.cast(borrowed, pl.INDEX)]) > 0:
                                     next_cold = borrowed
                         has_work = zero
-                        warm_mask = zero
-                        bit = one
                         chosen = pl.const(-1, pl.INDEX)
                         found_empty = zero
                         for slot in pl.range(slots):
                             column = wave * slot_stride + slot
                             if pl.read(table, [dst, column]) >= 0:
                                 has_work = one
-                                warm_mask = warm_mask + bit
                             else:
                                 if chosen < 0:
                                     chosen = slot
                                 if found_empty == 0 and pl.read(cache, [dst, slot]) < 0:
                                     chosen = slot
                                     found_empty = one
-                            bit = bit * pl.const(2, pl.INT32)
                         round_index = dst * weight_waves + wave
                         if next_cold < ranks * experts_per_rank and chosen >= 0:
                             column = wave * slot_stride + chosen
@@ -600,7 +596,6 @@ def moonep_plan_borrow(
                             last_cold = next_cold
                             has_work = one
                         pl.write(schedule, [round_index, 2], has_work)
-                        pl.write(schedule, [round_index, 4], warm_mask)
                         if has_work != 0:
                             round_count = pl.max(round_count, pl.cast(wave + 1, pl.INT32))
                 cube = pl.tile.reshape(assignments, [ranks, ranks, owner_width])
@@ -748,7 +743,6 @@ def _identity_plan(
             empty_schedule = pl.tile.full([weight_waves, INDEX_WIDTH], dtype=pl.INT32, value=-1)
             for wave in pl.range(weight_waves):
                 pl.write(empty_schedule, [wave, 2], pl.const(0, pl.INT32))
-                pl.write(empty_schedule, [wave, 4], pl.const(0, pl.INT32))
             schedule = pl.tile.reshape(empty_schedule, [1, weight_waves, INDEX_WIDTH])
             slot_schedule = pl.store(schedule, [owner, 0, 0], slot_schedule)
     return ready
